@@ -13,6 +13,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
+from ..auth import actor
 from ..models import Item, Signal, SignalType, SourceRun
 
 router = APIRouter()
@@ -69,6 +70,7 @@ def _todays_share(ctx: Any, key: str, week_start: str) -> Optional[dict]:
     # rather than show last week's share against this week's number.
     if not req or week.get("week_starts_monday") != week_start:
         return None
+    today = state.get("today") or {}
     return {
         "islands_due_today": req.get("islands_due_today"),
         "still_to_do_today": req.get("still_to_do_today"),
@@ -77,6 +79,11 @@ def _todays_share(ctx: Any, key: str, week_start: str) -> Optional[dict]:
                                              week.get("islands_completed")),
         "explain": req.get("explain") or req.get("basis"),
         "as_of": state.get("now"),
+        # Islands that DIDN'T count today (low accuracy / too fast to be genuine) —
+        # the counts above already exclude them; this is what makes that visible.
+        "accuracy": today.get("accuracy"),
+        "flagged": [{"title": i.get("title"), "reason": i.get("flag_reason")}
+                    for i in (today.get("flagged") or [])],
     }
 
 
@@ -120,7 +127,7 @@ async def set_target(key: str, body: TargetBody, request: Request) -> dict:
     if body.islands < 0:
         raise HTTPException(status_code=400, detail="islands must be >= 0")
     res = ctx.registry.set_target(source, body.islands, body.week_start, body.note)
-    await ctx.audit("user", "set_target", f"{key}:{res['week_start']}",
+    await ctx.audit(actor(request), "set_target", f"{key}:{res['week_start']}",
                     f"weekly target = {body.islands}"
                     + (f" ({body.note})" if body.note else ""))
     await ctx.after_change("target")
@@ -143,7 +150,7 @@ async def clear_target(key: str, request: Request,
         raise HTTPException(status_code=404, detail=f"unknown source: {key}")
     res = ctx.registry.clear_target(source, week_start)
     res["today"] = _todays_share(ctx, key, res["week_start"])
-    await ctx.audit("user", "clear_target", f"{key}:{res['week_start']}",
+    await ctx.audit(actor(request), "clear_target", f"{key}:{res['week_start']}",
                     f"back to {res['origin']}"
                     + (f" = {res['islands']}" if res.get("islands") is not None else ""))
     await ctx.after_change("target")

@@ -17,7 +17,7 @@ way, read [README.md](README.md); for running it, [USER-GUIDE.md](USER-GUIDE.md)
 ## Contents
 
 - [HTTP routes](#http-routes) — every endpoint, request and response
-- [Live updates](#live-updates) and [Authentication](#authentication)
+- [Live updates](#live-updates) and [Authentication](#authentication--two-tiers) — who may look, who may change
 - [Compiled rules](#compiled-rules) — the AST, the two execution paths, the wake-up contract
 - [Writing a source adapter](#writing-a-source-adapter) — the extension point
 - [AdGuard](#adguard) — REST surface, the service-state model, group membership
@@ -36,11 +36,17 @@ included with no prefix. The four routes defined inline in `main.py` (`/`, `/log
 
 Two cross-cutting behaviours apply everywhere and are not repeated per row:
 
-- **401** — the auth middleware (`warden/auth.py`) wraps the whole app. When
-  `WARDEN_PASSWORD` is set and the `warden_session` cookie is missing or bad, any path
-  starting `/api/` and `/ws` gets `401 {"detail": "authentication required"}`; any other
-  path gets a `303` to `/login`. `/login`, `/logout`, `/healthz`, `/favicon.ico` and
-  `/static/*` are exempt. With no password configured the middleware is a no-op.
+- **401** — the auth middleware (`warden/auth.py`) wraps the whole app, and it gates on the
+  **method**, not the route. With accounts configured and no valid `warden_session` cookie:
+  every `POST`/`PUT`/`PATCH`/`DELETE` under `/api/` is `401`, as are the two reads that are
+  not status (`GET /api/llm`, `/api/llm/{id}` and `GET /api/hosts/{host}/discover`); every
+  other `GET` and the WebSocket are served normally. A non-`/api` path gets a `303` to
+  `/login?next=…` instead of a JSON body. `/login`, `/logout`, `/healthz`, `/favicon.ico`
+  and `/static/*` are exempt. With no accounts configured the middleware is a no-op, and
+  with `WARDEN_PUBLIC_VIEW=0` it reverts to gating everything. Because the gate is
+  method-based, a new mutating route is protected the moment it is added — nothing has to
+  remember to opt in. `scripts/test_access_control.py` asserts exactly that, sweeping every
+  mutating path out of the app's own OpenAPI schema.
 - **422** — FastAPI's own body/query validation, on every route that takes a pydantic body.
 
 ### State and config — `api/routes_state.py`
@@ -51,7 +57,7 @@ All read-only; nothing here mutates AdGuard, so none of them audit or push.
 |---|---|---|---|---|---|
 | GET | `/api/state` | Full dashboard snapshot. | — | `StateSnapshot` fields flattened (`adguard`, `groups`, `updated_at`) plus `holds` — a dict keyed `"group/service"` → `{state, since, expires_at}`. `holds` rides alongside rather than inside the snapshot so the UI can badge manual flips the dynamic evaluator must not undo. | — |
 | GET | `/api/status` | The AdGuard connection/protection pill. | — | `AdGuardStatus` — `reachable`, `mode` (`live`\|`fake`), `version`, `protection_enabled`, `url`, `detail`. | — |
-| GET | `/api/config` | Static vocabulary the SPA draws controls from, all out of `config/warden.yaml`. | — | `{adguard:{url}, compiler:{backend, model, eval_model}, auth:{enabled}, groups:[{name, tag, services[]}], services[], subjects[], sources:[{key, display_name, enabled, schedule, subject}], signals[], quick_actions[]}`. `compiler.backend` is one of `anthropic-api`, `claude-cli`, `builtin-parser`; `eval_model` falls back to `llm_model`. | — |
+| GET | `/api/config` | Static vocabulary the SPA draws controls from, all out of `config/warden.yaml`. | — | `{adguard:{url}, compiler:{backend, model, eval_model}, auth:{enabled, public_view, user, can_control, accounts}, groups:[{name, tag, services[]}], services[], subjects[], sources:[{key, display_name, enabled, schedule, subject}], signals[], quick_actions[]}`. `compiler.backend` is one of `anthropic-api`, `claude-cli`, `builtin-parser`; `eval_model` falls back to `llm_model`. `auth` is per-request: `user` is the signed-in account or `null`, `can_control` is what the SPA greys itself out on, and `enabled:false` (no accounts at all) reports `can_control:true` for everyone. | — |
 | GET | `/api/audit` | Recent audit entries, newest first. | query `limit: int = 100` | `list[AuditEntry]` — `id, at, actor, action, target, detail, ok, ref`. `ref` points at a bigger record, e.g. `"llm:42"`. | — |
 | GET | `/api/llm` | Recent LLM exchanges, newest first, **without** their bodies — a listing shouldn't ship a megabyte of prompts to draw a table. | query `limit: int = 50` | `list[LlmCall]` with sizes in place of text. | — |
 | GET | `/api/llm/{call_id}` | One exchange verbatim: system prompt, message sent, reply received. | — | `LlmCall` — `id, at, purpose, backend, model, system, prompt, response, ok, ms, input_tokens, output_tokens, error`. | **404** — the log keeps only the recent few hundred calls; older ones are trimmed while their audit line remains. |
@@ -194,12 +200,12 @@ Built entirely from data the Weduc/ParentPay adapters already collected; this ne
 
 | Method | Path | Does | Response | Non-200 |
 |---|---|---|---|---|
-| GET | `/` | The SPA shell, with `/static/css/app.css` and `/static/js/app.js` URLs stamped `?v=<mtime>`. Nothing sets `Cache-Control` on `/static`, so a browser guesses days for a file that hasn't changed in a while; stamping makes a changed file a different URL, so an upgrade lands the moment the container restarts. Served `Cache-Control: no-cache`. | HTML | **303** to `/login` when a password is set and the cookie is missing |
-| GET | `/login` | Sign-in page. | HTML | **303** to `/` when already signed in |
-| POST | `/login` | Check credentials from a urlencoded form (`username`, `password`, parsed by hand with `parse_qs`, not a pydantic body). | **303** to `/` plus the `warden_session` cookie — httponly, samesite=lax, `max_age` ~10 years | **401** with the login page re-rendered and an error |
-| GET | `/logout` | Clear the cookie. | **303** to `/login` | — |
+| GET | `/` | The SPA shell, with `/static/css/app.css` and `/static/js/app.js` URLs stamped `?v=<mtime>`. Nothing sets `Cache-Control` on `/static`, so a browser guesses days for a file that hasn't changed in a while; stamping makes a changed file a different URL, so an upgrade lands the moment the container restarts. Served `Cache-Control: no-cache`. Open to a signed-out visitor — the SPA renders itself read-only. | HTML | **303** to `/login` only when `WARDEN_PUBLIC_VIEW=0` and the cookie is missing |
+| GET | `/login` | Sign-in page. `?next=<path>` is carried through the form and must start with a single `/` (anything else falls back to `/`). | HTML | **303** to `next` when already signed in |
+| POST | `/login` | Check credentials from a urlencoded form (`username`, `password`, `next`, parsed by hand with `parse_qs`, not a pydantic body). Audits `sign_in` as `user:<name>`, or `sign_in_failed` (ok=false) with the attempted username. Consecutive failures stall the next attempt (`Auth.failure_delay()`). | **303** to `next` plus the `warden_session` cookie — httponly, samesite=lax, `max_age` ~10 years | **401** with the login page re-rendered and an error |
+| GET | `/logout` | Clear the cookie. | **303** to `/` (or `/login` when `WARDEN_PUBLIC_VIEW=0`) | — |
 | GET | `/healthz` | Liveness. Public — exempt from the auth middleware. | `{ok: true, adguard_mode}` | — |
-| WS | `/ws` | Live push. Subscribes to the EventHub, primes the client with `{type:"state", snapshot, holds}` (or `{type:"error", detail}` if the snapshot fails — a broken snapshot must not abort the connection) and `{type:"signals", signals}`, then forwards every published event as JSON. Producers are `ctx.after_change` (`type:"state"`), `ctx.audit` (`type:"audit"`) and `ctx.emit_signal_update` (`type:"signal"`). | JSON frames | **close 1008** when the cookie check fails — HTTP middleware doesn't see websockets, so the gate is enforced inside the handler |
+| WS | `/ws` | Live push. Subscribes to the EventHub, primes the client with `{type:"state", snapshot, holds}` (or `{type:"error", detail}` if the snapshot fails — a broken snapshot must not abort the connection) and `{type:"signals", signals}`, then forwards every published event as JSON. Producers are `ctx.after_change` (`type:"state"`), `ctx.audit` (`type:"audit"`) and `ctx.emit_signal_update` (`type:"signal"`). | JSON frames | **close 1008** when `Auth.can_view` fails — HTTP middleware doesn't see websockets, so the gate is enforced inside the handler. It gates on *viewing*, not control: the socket only ever pushes, so a signed-out viewer keeps live updates |
 
 ### Call-outs
 
@@ -327,74 +333,121 @@ Drops are per-client and silent: there is no sequence number, ack or backfill. A
 
 The WebSocket endpoint is the only subscriber to the hub.
 
-## Authentication
+## Authentication — two tiers
 
-Off unless a password is set, so Warden runs open out of the box. Everything is stdlib
-`hmac`/`hashlib` — no dependency, no session store.
+**Anyone may look, an account may change.** Off entirely unless at least one account is
+configured, so Warden runs open out of the box. Everything is stdlib `hmac`/`hashlib` — no
+dependency, no session store, no user table.
 
-| Setting | Env | Default |
-|---|---|---|
-| `auth_username` | `WARDEN_USERNAME` | `admin` |
-| `auth_password` | `WARDEN_PASSWORD` | `""` — empty means auth disabled |
-| `auth_secret` | `WARDEN_SECRET` | `""` — derived from the credentials if unset |
+### Accounts
 
-`Auth.enabled` is `bool(password)`. The middleware is a no-op and `check_cookies` returns
-`True` whenever it is false.
+`WARDEN_USERS="cliff:pw1, Claire:pw2"` — comma-separated (newlines also accepted), split on
+the **first** colon, so a password may contain colons but not commas. Entries with no colon,
+no password, or a username outside `[A-Za-z0-9._-]{1,64}` are dropped with a `log.warning`
+rather than producing an account nobody can use (`parse_users`). `WARDEN_USERNAME` /
+`WARDEN_PASSWORD` add one more account (`setdefault`, so `WARDEN_USERS` wins on a clash).
+
+Accounts are held keyed by casefolded username → `(display name, password)`, so `Cliff` and
+`cliff` are the same account and the display spelling is what the audit log shows.
+`Auth.enabled` is `bool(accounts)`; with it false the middleware is a no-op, `can_control`
+and `can_view` are always `True`, and `user_for` is always `None`.
+
+### The three questions
+
+| Method | Answers |
+|---|---|
+| `user_for(cookies)` | Which account is signed in, or `None`. |
+| `can_control(cookies)` | May this request change something? `True` when auth is off. |
+| `can_view(cookies)` | May it see the state? `True` when auth is off **or** `public_view`. |
+
+`check_cookies` is kept as an alias of `can_control` — it always meant "may this act".
 
 ### Cookie
 
 - Name: `warden_session`.
-- Value: `<username>.<hmac-sha256 hexdigest>`, the HMAC taken over `"warden|" + username`
-  keyed by `sha256(WARDEN_SECRET or "<username>:<password>")`.
-- The cookie carries no secret, only a signature over the username; it is verified by
-  recomputing and `hmac.compare_digest`, and the embedded username must equal the configured
-  one.
+- Value: `<casefolded username>.<hmac-sha256 hexdigest>`, the HMAC taken over
+  `"warden|<username>|<sha256(that account's password)>"`, keyed by
+  `sha256(WARDEN_SECRET or "warden|" + every "user:password" sorted and joined)`.
+- The password stamp inside the signed message is what makes revocation per-account: with
+  `WARDEN_SECRET` pinned, changing one person's password changes only their signature.
+- Verified by recomputing and `hmac.compare_digest`; an unknown username yields no signature
+  at all and so authenticates nobody, whatever the hex says.
 - Set on a successful `POST /login`: `max_age=10*365*24*3600` (~10 years), `httponly`,
-  `samesite="lax"`, `path="/"`. No `Secure` flag — it has to work over plain HTTP on the
-  LAN.
+  `samesite="lax"`, `path="/"`. No `Secure` flag — it has to work over plain HTTP on the LAN.
 - The token holds no timestamp or nonce, so nothing expires it server-side; the ~10-year
-  max-age is the whole lifetime, deliberately "practically forever" so a reboot never logs
+  max-age is the whole lifetime, deliberately "practically forever" so a reboot never signs
   the household out.
+
+### Sign-in throttle
+
+`Auth.failure_delay()` returns `0` for the first three consecutive failures, then a doubling
+wait capped at 8s, reset by any success (`note_attempt`). Counted **globally**, not per-IP:
+behind docker bridge networking every request arrives from the gateway address anyway, and a
+global count is the one a scripted guesser cannot sidestep by changing device. `main.py`
+awaits the delay *before* checking the credentials.
 
 ### Public paths
 
 Exact: `/login`, `/logout`, `/healthz`, `/favicon.ico`. Prefix: `/static/`.
 
-### Unauthenticated behaviour
+### Signed-out behaviour, with accounts configured
 
-| Path | Response |
+| Request | Response |
 |---|---|
-| `/api/*` or exactly `/ws` | `401` with `{"detail": "authentication required"}` |
-| Everything else | `303` redirect to `/login` |
+| `GET` on `/api/*` (except the admin reads below) or `/ws` | served |
+| `GET /api/llm`, `/api/llm/{id}`, `/api/hosts/{host}/discover` | `401` |
+| Any `POST`/`PUT`/`PATCH`/`DELETE` on `/api/*` | `401 {"detail": "read-only — sign in to change anything in Warden"}` |
+| Any non-`/api` path | `303` to `/login?next=<path>` |
+| Anything at all, when `WARDEN_PUBLIC_VIEW=0` | `401` / `303` as above |
 
-The split exists so a fetch from the SPA gets a status it can act on instead of a login
-page's HTML.
+The `/api` vs page split exists so a fetch from the SPA gets a status it can act on instead
+of a login page's HTML. The two admin-only reads are there because they are not "the current
+status of things": `/api/llm*` returns the verbatim prompts and replies, which quote the
+household's school messages, and `discover` runs commands on the NAS over SSH.
 
 The `path == "/ws"` branch is close to dead: `make_auth_middleware` is installed with
 `app.middleware("http")`, which never runs for a WebSocket scope. It fires only for a plain
 HTTP request to `/ws` (a `curl` with no upgrade headers). Real handshakes are gated inside
-the endpoint and get close code `1008`.
+the endpoint, on `can_view`, and get close code `1008`.
+
+### Attribution
+
+The middleware stashes the signed-in account on the request (`scope["state"]["warden_user"]`)
+on **every** request, gate or no gate, so route handlers have one place to ask.
+`auth.actor(request)` turns that into the audit `actor`: `user:cliff`, or a bare `user` when
+no accounts are configured. Every mutating route uses it, and the Activity feed's badge
+colouring already splits an actor on `:`, so a named actor keeps the "user" colour.
+
+`routes_actions._requester` — the human-readable half of the protection-off audit line — now
+puts `"<account> (signed in)"` first, ahead of the self-declared device name, because it is
+the one part that had to be proved rather than typed. The "say who you are" refusal applies
+only when nobody is signed in; the reason gate and the streaming-excuse filter apply always.
 
 ### Other routes
 
-- `GET /login` with a valid cookie redirects to `/` (303). With auth disabled
-  `check_cookies` is always true, so `/login` always redirects and `check_credentials`
-  always returns false — the login form is unusable, correctly, since nothing needs it.
+- `GET /login` with a valid cookie redirects to `next` (303). With auth disabled nobody can
+  ever be signed in and `check_credentials` always returns `None` — the login form is
+  unusable, correctly, since nothing needs it.
 - `POST /login` with wrong credentials re-renders the form with status `401`.
-- `GET /logout` deletes the cookie and redirects to `/login`. It only clears the browser's
-  copy — the token stays valid, as there is no server-side revocation, so a cookie captured
-  elsewhere survives a logout.
+- `next` is only honoured when it starts with a single `/`; anything else becomes `/`, so
+  the parameter cannot bounce a signer-in off to another host.
+- `GET /logout` deletes the cookie and redirects to `/` (the read-only view) — or to
+  `/login` when `WARDEN_PUBLIC_VIEW=0`. It only clears the browser's copy; the token stays
+  valid, as there is no server-side revocation, so a cookie captured elsewhere survives a
+  logout.
 
 ### What invalidates existing cookies
 
-The signing secret is `sha256(WARDEN_SECRET)` if set, otherwise
-`sha256("<username>:<password>")`. So:
+The signing secret is `sha256(WARDEN_SECRET)` if set, otherwise `sha256` of every
+`user:password` pair sorted and joined. The per-account signature additionally stamps that
+account's own password. So:
 
-- Changing `WARDEN_PASSWORD` or `WARDEN_USERNAME` while `WARDEN_SECRET` is unset rotates the
-  derived secret and invalidates every issued cookie.
-- Changing, setting, or unsetting `WARDEN_SECRET` does the same.
-- Setting `WARDEN_SECRET` explicitly pins the secret, after which a password change no
-  longer invalidates anything.
+- With `WARDEN_SECRET` **unset**: changing, adding or removing *any* account's password
+  rotates the derived secret and invalidates *every* issued cookie.
+- With `WARDEN_SECRET` **set**: changing one account's password invalidates only that
+  account's cookies. Removing an account invalidates its cookies (no account, no signature)
+  and leaves everyone else signed in.
+- Changing, setting, or unsetting `WARDEN_SECRET` itself invalidates everything.
 
 Nothing else does — not a restart, not a redeploy, not logout.
 
@@ -1488,10 +1541,13 @@ connection, so this read is slower than the rest of the API. (`HostControl` hold
 `_status_cache` that `set_running` invalidates, but nothing populates or reads it — every
 probe is live.)
 
-`set_running(svc, running)` runs `svc.start` or `svc.stop`, truncates the output to 300
-chars, sets `ok = (exit code == 0)`, writes an audit row (`actor "user"`, kind
+`set_running(svc, running, who="user")` runs `svc.start` or `svc.stop`, truncates the output
+to 300 chars, sets `ok = (exit code == 0)`, writes an audit row (actor `who`, kind
 `host_service`, target `<id>=running|stopped`), clears the cache entry, logs a warning on
-non-zero exit, and returns `{"id", "requested", "ok", "detail"}`. `ok` reflects the
+non-zero exit, and returns `{"id", "requested", "ok", "detail"}`. The caller names itself
+because the same lever is pulled from three places — a person at the switch
+(`user:<account>`), a scheduled rule and the dynamic evaluator (both `rule:<id>`) — and the
+feed is unreadable if the nightly Plex stop claims to have been a person. `ok` reflects the
 command's exit status only — it does not re-probe to confirm the service actually reached
 that state.
 
@@ -1903,9 +1959,11 @@ Every `os.getenv` / `os.environ` read under `warden/`. Eighteen of them land in 
 | `WARDEN_TZ` | `tz` | `Europe/London` | `Europe/London` | Timezone for both schedulers |
 | `WARDEN_EVAL_INTERVAL_MIN` | `eval_interval_min` | `10` | `60` | **Differs** — safety-net tick; dynamic rules normally schedule their own next check |
 | `WARDEN_COLLECT_WAIT_SEC` | `collect_wait_sec` | `180` | `180` | How long an evaluation waits for a running or overdue collection before deciding without it |
+| `WARDEN_USERS` | `auth_users` | `""` | *(empty)* | The accounts allowed to change things: `cliff:pw1,claire:pw2`. First colon splits; usernames match `[A-Za-z0-9._-]{1,64}` and are case-insensitive |
 | `WARDEN_USERNAME` | `auth_username` | `admin` | `admin` | |
-| `WARDEN_PASSWORD` | `auth_password` | `""` | *(empty)* | Empty disables the login gate entirely |
-| `WARDEN_SECRET` | `auth_secret` | `""` | *(empty)* | Cookie-signing key; empty derives it from `username:password`, so a password change logs everyone out |
+| `WARDEN_PASSWORD` | `auth_password` | `""` | *(empty)* | The older single account. Empty **and** `WARDEN_USERS` empty disables the gate entirely |
+| `WARDEN_PUBLIC_VIEW` | `public_view` | `True` | `1` | `1` = anyone may read, only an account may write. `0` = the old all-or-nothing gate |
+| `WARDEN_SECRET` | `auth_secret` | `""` | *(empty)* | Cookie-signing key; empty derives it from every account's password, so any password change signs everyone out. Pinned, a password change signs out only that account |
 | `WEDUC_USERNAME` | — | `""` | *(empty)* | Named by `secrets:` on both the weduc and parentpay sources; also read directly by `warden/adapters/weduc/login.py` and `warden/adapters/parentpay/login.py` |
 | `WEDUC_PASSWORD` | — | `""` | *(empty)* | As above |
 | `QNAP_SSH_USER` | — | `""` | *(empty)* | Read via `HostConfig.user_env` in `warden/hosts.py:44` |
@@ -2081,8 +2139,9 @@ purposeful: `switch_pins` self-pruning (below), `delete_override`, `delete_rule`
 ### An audit entry, and the link to a transcript
 
 `AuditEntry`: `id`, `at` (defaults to now), `actor`, `action`, `target`, `detail`, `ok`,
-`ref`. `actor` is `system` | `user` | `scheduler` | `evaluator` | `rule:<id>` | `source:<key>` |
-`weduc` | `llm` | …; `action` is the
+`ref`. `actor` is `system` | `user:<account>` (a bare `user` only when no accounts are
+configured) | `scheduler` | `evaluator` | `rule:<id>` | `source:<key>` | `weduc` | `llm` | …;
+`action` is the
 verb (`set_service`, `set_group`, `source_run`, `llm_call`, `override.expired`, …).
 `ctx.audit()` writes the row and publishes `{"type": "audit", "entry": …}` on the EventHub,
 so open browsers get the line without polling. `list_audit` returns newest-first.

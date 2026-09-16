@@ -5,7 +5,7 @@
  * Structure (top → bottom):
  *   1. dom helpers        — a tiny hyperscript `h()` (safe: strings become text)
  *   2. formatters/icons   — time, cron, trigger + action humanizers, SVG icons
- *   3. API layer          — fetch wrapper over /api/*
+ *   3. API layer          — fetch wrapper over /api/*, and the read-only gate
  *   4. store              — plain object; explicit render(), no magic reactivity
  *   5. live client        — /ws with 5s /api/state polling fallback + reconnect
  *   6. view renderers     — dashboard / rules / sources / activity / about
@@ -152,9 +152,47 @@ function icon(name, size = 18) {
 
 /* ── 3. API layer ───────────────────────────────────────────────────────── */
 
+/* Warden has two tiers: anyone may SEE the state of things, only a signed-in account
+ * may CHANGE it. The server enforces that on every request — everything below is the
+ * browser being honest about it up front, so a viewer gets "sign in to change this"
+ * instead of a control that looks live and then 401s. */
+
+const READ_ONLY = "Read-only — sign in to change anything in Warden.";
+
+/** May this browser change anything?
+ *  Unknown (config not loaded yet, or the request for it failed) counts as YES: the
+ *  server is the one that decides, and it answers 401 either way. Guessing "no" here
+ *  would grey out a parent's controls over a hiccup fetching /api/config. */
+function canControl() { return !store.auth || store.auth.can_control !== false; }
+/** Are there accounts at all? (false = Warden is wide open, nothing to sign in to.) */
+function authOn() { return !!(store.auth && store.auth.enabled); }
+function signInHref() { return "/login?next=" + encodeURIComponent(location.pathname); }
+
+/** Re-read who we are. Called when a request comes back 401 — the cookie has expired,
+ *  or a password changed — so the UI stops offering controls it no longer has.
+ *  Re-entrancy-guarded: /config can 401 too (when even looking needs a sign-in), and
+ *  that answer must not send us round again. */
+let authRefreshing = false;
+async function refreshAuth() {
+  if (authRefreshing) return;
+  authRefreshing = true;
+  try {
+    const cfg = await API.get("/config");
+    if (cfg && cfg.auth) { store.config = cfg; store.auth = cfg.auth; render(); }
+  } catch (e) {
+    // Not even the config is readable: this Warden is private and we are signed out.
+    // Nothing on the page can work, so go and get a session.
+    if (e && e.status === 401) location.href = signInHref();
+  } finally { authRefreshing = false; }
+}
+
 const API = {
   base: "/api",
   async req(method, path, body) {
+    if (method !== "GET" && !canControl()) {
+      const err = new Error(READ_ONLY); err.status = 401; err.readOnly = true;
+      throw err;
+    }
     const opts = { method, headers: {} };
     if (body !== undefined) {
       opts.headers["Content-Type"] = "application/json";
@@ -170,6 +208,7 @@ const API = {
         msg = Array.isArray(msg) ? msg.map((e) => e.msg || JSON.stringify(e)).join("; ")
                                  : JSON.stringify(msg);
       const err = new Error(msg); err.status = res.status; err.data = data;
+      if (res.status === 401) { err.readOnly = true; if (path !== "/config") refreshAuth(); }
       throw err;
     }
     return data;
@@ -187,6 +226,7 @@ const store = {
   connected: false,
   snapshot: null,     // StateSnapshot
   config: null,       // /api/config summary
+  auth: null,         // {enabled, public_view, user, can_control} — who we are
   status: null,       // AdGuardStatus (about view)
   rules: [],          // Rule[]
   sources: [],        // source dicts
@@ -283,15 +323,20 @@ function applySignal(sig) {
   applyTargetSignal(sig);
   if (store.view === "sources") patchSignalValue(sig);  // keep simulate inputs intact
 }
-/** The weekly-target row's "today" figure IS these two signals, so patch it from them
+/** The weekly-target row's "today" figure IS these signals, so patch it from them
  *  rather than refetching the target every time a collection lands. */
 function applyTargetSignal(sig) {
   const t = sig.source && store.targets ? store.targets[sig.source] : null;
   if (!t || typeof sig.key !== "string") return;
-  const field = sig.key.endsWith(".islands_due_today") ? "islands_due_today"
-    : sig.key.endsWith(".islands_completed_today") ? "completed_today" : null;
-  if (!field) return;
-  t.today = Object.assign({}, t.today, { [field]: sig.value });
+  const patch = {};
+  if (sig.key.endsWith(".islands_due_today")) patch.islands_due_today = sig.value;
+  else if (sig.key.endsWith(".islands_completed_today")) patch.completed_today = sig.value;
+  else if (sig.key.endsWith(".accuracy_today")) patch.accuracy = sig.value;
+  // rushed_today carries the flagged islands themselves in its meta — the same shape
+  // the target endpoint returns, so no extra fetch is needed to show them live.
+  else if (sig.key.endsWith(".rushed_today")) patch.flagged = (sig.meta && sig.meta.flagged_islands_today) || [];
+  else return;
+  t.today = Object.assign({}, t.today, patch);
   if (sig.meta && sig.meta.basis) t.today.explain = sig.meta.basis;
   if (store.view === "sources") render();
 }
@@ -340,7 +385,57 @@ function updateChrome() {
     const txt = $(".live-dot-text", dot);
     if (txt) txt.textContent = store.connected ? "live" : "reconnecting";
   }
+  updateAuthBox();
   updateProtectionGate();
+}
+
+/** Who you are, in the top bar — and the way in or out.
+ *  Nothing at all when no accounts are configured: there is no session to show, and a
+ *  permanent "open access" badge would just be noise. The About page says it there. */
+function updateAuthBox() {
+  const box = $("#authBox");
+  if (!box) return;
+  if (!authOn()) { box.replaceChildren(); return; }
+  if (canControl()) {
+    box.replaceChildren(
+      h("span", { class: "authbox-who", title: "Signed in — you can change things" },
+        icon("shield", 14), store.auth.user || "signed in"),
+      h("a", { class: "btn btn-sm btn-ghost", href: "/logout" }, "Sign out"));
+  } else {
+    box.replaceChildren(
+      h("span", { class: "authbox-ro", title: READ_ONLY }, "read-only"),
+      h("a", { class: "btn btn-sm btn-primary", href: signInHref() }, "Sign in"));
+  }
+}
+
+/** The band across the top of a read-only view: what you can do, and how to do more. */
+function readOnlyBanner() {
+  return h("div", { class: "ro-banner" },
+    icon("shield", 16),
+    h("div", { class: "ro-text" },
+      h("strong", {}, "Read-only. "),
+      "This is everything Warden is doing right now. Signing in is what lets you " +
+      "change it — and puts your name on the change."),
+    h("a", { class: "btn btn-sm btn-primary", href: signInHref() }, "Sign in"));
+}
+
+/** Take every control in the mounted view out of service for a viewer.
+ *
+ * A sweep, rather than a `disabled` flag threaded through forty call sites — and the
+ * failure modes point the right way round. Miss a control here and a viewer loses a
+ * harmless expander; mark a mutating one `data-ro` by mistake and the server still
+ * refuses it. Only controls that change what is ON SCREEN carry `data-ro`. */
+function applyReadOnly() {
+  const mount = $("#view");
+  if (!mount) return;
+  const ro = authOn() && !canControl();
+  mount.classList.toggle("is-readonly", ro);
+  if (!ro) return;
+  for (const el of mount.querySelectorAll("button, input, select, textarea")) {
+    if (el.hasAttribute("data-ro")) continue;
+    el.disabled = true;
+    if (!el.title) el.title = "Sign in to change this";
+  }
 }
 
 /* ── protection gate ────────────────────────────────────────────────────────
@@ -396,10 +491,13 @@ function protectionOffDialog() {
     };
     const onKey = (e) => { if (e.key === "Escape") close(null); };
     const fail = (m) => { err.textContent = m; err.hidden = false; };
+    const signedIn = !!(store.auth && store.auth.user);
     const submit = async () => {
       const why = reason.value.trim(), who = device.value.trim();
-      if (!who) { fail("Say who is turning it off — the name is remembered, so this device only asks once."); device.focus(); return; }
-      localStorage.setItem("warden_device", who);
+      // Signed in, the account is the identity and the device name is a nicety. Open
+      // (no accounts at all), the typed name is the ONLY identity — so it is required.
+      if (!who && !signedIn) { fail("Say who is turning it off — the name is remembered, so this device only asks once."); device.focus(); return; }
+      if (who) localStorage.setItem("warden_device", who);
       busy = true;
       btn.disabled = true; btn.textContent = "Turning off…";
       cancelBtn.disabled = true;                     // a cancel now would be a lie —
@@ -427,7 +525,9 @@ function protectionOffDialog() {
         "letting the kids stream, close this and use the Streaming buttons instead."),
       h("label", { class: "pod-label" }, "Why does it need to be off? (recorded in the activity log)"),
       reason, err,
-      h("label", { class: "pod-label" }, "Who is turning it off?"),
+      h("label", { class: "pod-label" },
+        signedIn ? `Which device? (optional — this goes in the log as ${store.auth.user})`
+                 : "Who is turning it off?"),
       device,
       h("div", { class: "pod-btns" }, cancelBtn, btn),
     ));
@@ -479,10 +579,14 @@ function updateProtectionGate() {
     info && info.detail
       ? h("p", { class: "pgate-who" }, `${info.detail} · ${fmtTime(info.at)}`)
       : null,
-    h("button", {
-      class: "btn pgate-btn", type: "button", disabled: store.protectionBusy,
-      onclick: enableProtection,
-    }, store.protectionBusy ? "Turning it on…" : "Turn protection back on"),
+    canControl()
+      ? h("button", {
+          class: "btn pgate-btn", type: "button", disabled: store.protectionBusy,
+          onclick: enableProtection,
+        }, store.protectionBusy ? "Turning it on…" : "Turn protection back on")
+      // A viewer cannot turn it back on, so offer the door rather than a dead button.
+      : h("a", { class: "btn pgate-btn", href: signInHref() },
+          "Sign in to turn protection back on"),
     h("p", { class: "pgate-foot" }, "Warden is locked until protection is back on."),
   ));
 }
@@ -809,7 +913,7 @@ function renderReminders() {
   if (all.length > days.length) {
     wrap.append(h("button", {
       class: "btn btn-sm btn-ghost rem-more", type: "button",
-      onclick: () => { store.remindersAllDays = true; render(); },
+      "data-ro": "", onclick: () => { store.remindersAllDays = true; render(); },
     }, `Show ${all.length - days.length} more day${all.length - days.length === 1 ? "" : "s"}`));
   }
 
@@ -1503,6 +1607,14 @@ function weeklyTargetRow(key, t) {
           title: today.explain || "",
         }, `today: ${today.completed_today || 0}/${due}`)
       : null,
+    // An island that scored too low or finished too fast didn't count above — this is
+    // what makes that visible here rather than only in Activity/Signals.
+    (today.flagged && today.flagged.length)
+      ? h("span", {
+          class: "target-flag",
+          title: today.flagged.map((f) => `${f.title}: ${f.reason}`).join("\n"),
+        }, `⚠ ${today.flagged.length} didn't count`)
+      : null,
     save,
     reset,
   );
@@ -1823,7 +1935,7 @@ function renderActivity() {
     h("label", { class: "audit-filter", title:
         "Show the model calls Warden made — open one to read the exact prompt and reply" },
       h("input", {
-        type: "checkbox", checked: store.showLlm,
+        type: "checkbox", checked: store.showLlm, "data-ro": "",
         onchange: (e) => { store.showLlm = e.target.checked; render(); },
       }),
       ` LLM calls${llmCount ? ` (${llmCount})` : ""}`)));
@@ -1843,7 +1955,9 @@ function auditRow(e) {
   // a whole-house protection kill must jump out of the feed, not blend in
   const protOff = e.action === "set_protection" && /^DISABLED/.test(e.detail || "");
   // Anything the model was asked keeps its transcript; the row carries the id of it.
-  const llmId = /^llm:(\d+)$/.exec(e.ref || "");
+  // The row always says a model was called; reading the exchange itself needs an
+  // account (the server refuses /api/llm/<id> to a viewer), so don't dangle the button.
+  const llmId = canControl() ? /^llm:(\d+)$/.exec(e.ref || "") : null;
   return h("div", { class: "audit-row" + (e.ok ? "" : " err") + (protOff ? " prot-off" : "")
                     + (isLlmRow(e) ? " is-llm" : "") },
     h("span", { class: "audit-time" }, fmtTime(e.at)),
@@ -1944,7 +2058,7 @@ function renderAbout() {
     "claude-cli": `Claude Code CLI · ${comp.model || "?"} (no API key)`,
     "builtin-parser": "built-in deterministic parser (no API key or CLI needed)",
   }[comp.backend] || "built-in deterministic parser";
-  const authOn = !!(cfg.auth && cfg.auth.enabled);
+  const au = cfg.auth || {};
   const wrap = h("div", {});
 
   wrap.append(h("div", { class: "section-head" }, h("h2", {}, "Settings & About")));
@@ -1957,9 +2071,17 @@ function renderAbout() {
         h("dt", {}, "Protection"),    h("dd", {}, ag.protection_enabled === false ? "off" : "on"),
         h("dt", {}, "Rule compiler"), h("dd", {}, backendLabel),
         h("dt", {}, "Live link"),     h("dd", {}, store.connected ? "WebSocket connected" : "polling /api/state (WS down)"),
-        h("dt", {}, "Session"),       h("dd", {}, authOn
-          ? h("a", { href: "/logout", style: "color:var(--danger,#ff6b6b);font-weight:600;text-decoration:none" }, "Log out")
-          : "no login configured (open access)"),
+        h("dt", {}, "Who can change things"), h("dd", {}, !au.enabled
+          ? h("span", { style: "color:var(--warn)" },
+              "anyone on this network — no accounts configured")
+          : `${au.accounts} account${au.accounts === 1 ? "" : "s"}; `
+            + (au.public_view ? "anyone may see the status" : "sign-in needed even to look")),
+        h("dt", {}, "Session"),       h("dd", {}, !au.enabled ? "open access"
+          : au.user
+            ? [`signed in as ${au.user} · `,
+               h("a", { href: "/logout", style: "color:var(--danger,#ff6b6b);font-weight:600;text-decoration:none" }, "Sign out")]
+            : [ "read-only · ",
+               h("a", { href: signInHref(), style: "color:var(--accent);font-weight:600;text-decoration:none" }, "Sign in")]),
       ),
       h("p", { style: "margin-top:16px;color:var(--text-muted);font-size:13px" },
         "Warden gives a web UI over AdGuard Home, runs a plain-English rules engine, " +
@@ -1999,7 +2121,9 @@ function render() {
     t.classList.toggle("is-active", t.dataset.view === store.view));
   const mount = $("#view");
   const build = VIEWS[store.view] || renderDashboard;
-  mount.replaceChildren(build());
+  const ro = authOn() && !canControl();
+  mount.replaceChildren(...(ro ? [readOnlyBanner(), build()] : [build()]));
+  applyReadOnly();
   updateChrome();
 }
 
@@ -2051,8 +2175,12 @@ function wireTabs() {
 
 async function boot() {
   wireTabs();
-  // config carries the signal vocabulary + subjects the UI renders dynamically
-  try { store.config = await API.get("/config"); } catch {}
+  // config carries the signal vocabulary + subjects the UI renders dynamically,
+  // and says whether this browser may change any of it
+  try {
+    store.config = await API.get("/config");
+    store.auth = (store.config && store.config.auth) || null;
+  } catch {}
   live.connect();               // pushes an initial state + signals snapshot
   setView("dashboard");
 }

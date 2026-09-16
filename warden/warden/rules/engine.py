@@ -408,7 +408,7 @@ class RuleEngine:
         for a in compiled.actions:
             d = a.model_dump(mode="json")
             try:
-                note = await self._execute(a, fired_by)
+                note = await self._execute(a, fired_by, f"rule:{rule.id}")
                 d["ok"] = True
                 if note:
                     d["note"] = note
@@ -433,7 +433,8 @@ class RuleEngine:
         await self.ctx.after_change("rule")
         return {"ok": ok, "detail": detail, "actions": results}
 
-    async def _execute(self, action: Action, fired_by: str = "reset") -> Optional[str]:
+    async def _execute(self, action: Action, fired_by: str = "reset",
+                       who: str = "system") -> Optional[str]:
         """Dispatch one action to the matching AdGuardService method.
 
         Group/service/client names are validated against config first, so an unknown
@@ -495,7 +496,7 @@ class RuleEngine:
                 return "spared: manual hold"
             if fired_by == "reset":
                 self.ctx.db.clear_pins([("_host", action.service)])
-            await self.ctx.hosts.set_running(svc, action.running)
+            await self.ctx.hosts.set_running(svc, action.running, who)
         else:  # discriminated union makes this unreachable, but stay defensive
             raise ValueError(f"unknown action kind: {k}")
         return None

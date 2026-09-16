@@ -32,6 +32,22 @@ def _holds(ctx) -> dict:
             for (g, svc), row in ctx.db.active_pins(utcnow().isoformat()).items()}
 
 
+def _auth_block(ctx, request: Request) -> dict:
+    """The signed-in identity and tier, as the SPA needs it.
+
+    `enabled` false means no accounts are configured at all and everyone can do
+    everything — the out-of-the-box state, and the one the About page warns about.
+    """
+    auth = ctx.auth
+    if auth is None or not auth.enabled:
+        return {"enabled": False, "public_view": True, "user": None,
+                "can_control": True, "accounts": 0}
+    from ..auth import signed_in_user
+    who = signed_in_user(request)
+    return {"enabled": True, "public_view": auth.public_view, "user": who,
+            "can_control": who is not None, "accounts": len(auth.usernames)}
+
+
 @router.get("/status")
 async def get_status(request: Request) -> AdGuardStatus:
     """Just the AdGuard connection/protection status pill."""
@@ -55,7 +71,9 @@ async def get_config(request: Request) -> dict:
             # the dynamic evaluator may run on a stronger model than the compiler
             "eval_model": ctx.settings.eval_model or ctx.settings.llm_model,
         },
-        "auth": {"enabled": bool(ctx.auth and ctx.auth.enabled)},
+        # Who is asking, and what may they do about it? The SPA draws itself
+        # read-only from `can_control` — the server enforces it regardless.
+        "auth": _auth_block(ctx, request),
         "groups": [
             {
                 "name": g.name,

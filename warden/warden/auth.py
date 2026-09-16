@@ -1,95 +1,290 @@
-"""Basic auth — a static username/password login gate with a long-lived cookie.
+"""Auth — who may *look* at Warden, and who may *change* it.
+
+Two tiers, and the split is the point:
+
+  * **Anyone** on the LAN can see the current state of things — the dashboard, the
+    devices, the rules, the reminders, the activity feed. Status is not a secret in a
+    house where everyone lives under these rules; being able to see that YouTube is
+    blocked until 4pm settles an argument rather than starting one.
+  * **A named account** is needed to change any of it. Every mutating request
+    (POST/PUT/PATCH/DELETE) — every toggle, quick action, rule edit, device unblock and
+    the whole-house protection switch — needs a signed-in user, and the audit line then
+    records *which person*, not which device claimed to be which person.
+
+Accounts are `WARDEN_USERS=cliff:pw1,claire:pw2` (the first colon splits, so a password
+may contain colons but not commas). `WARDEN_USERNAME`/`WARDEN_PASSWORD` still work and
+define one more account, so an existing single-password install keeps working.
+
+With **no accounts configured at all** the whole gate is off and everything is open —
+Warden still boots with nothing set up. Set `WARDEN_PUBLIC_VIEW=0` to go back to the old
+all-or-nothing behaviour, where signing in is needed even to look.
 
 Deliberately minimal and dependency-free (stdlib hmac/hashlib):
-  * one configured user (WARDEN_USERNAME / WARDEN_PASSWORD).
-  * on login we set a signed session cookie. The signature uses a secret that is
-    stable across restarts (WARDEN_SECRET, or derived from the credentials), so the
-    cookie survives reboots and lasts ~10 years — "practically forever". Changing the
-    password rotates the derived secret and invalidates old cookies.
-  * the cookie carries no secret, only `username.hmac(username)`, compared in
-    constant time. Fine for a personal LAN tool.
+  * on login we set a signed session cookie. The signature uses a secret that is stable
+    across restarts (WARDEN_SECRET, or derived from the credentials), so the cookie
+    survives reboots and lasts ~10 years — "practically forever".
+  * the cookie carries no secret, only `username.hmac(username, password-stamp)`,
+    compared in constant time. Fine for a personal LAN tool. Because the signature is
+    stamped with that user's own password, changing one person's password signs out
+    only that person — as long as WARDEN_SECRET is pinned. Leave it unset and the whole
+    secret is derived from the credentials, so any password change signs everyone out.
 
-Auth is OFF unless a password is set, so Warden still runs open out of the box.
-The HTTP middleware gates pages (redirect to /login) and the API/WS (401/close);
-static assets and /healthz stay public.
+The HTTP middleware enforces the split; the WebSocket only ever pushes state, so it is
+gated on *viewing*, not on control. Static assets and /healthz stay public either way.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
-from typing import Mapping
+import html
+import logging
+import re
+from typing import Mapping, Optional
+from urllib.parse import quote
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse
 
 from .config import Settings
 
+log = logging.getLogger("warden.auth")
+
 COOKIE = "warden_session"
 MAX_AGE = 10 * 365 * 24 * 3600           # ~10 years
 _PUBLIC_EXACT = {"/login", "/logout", "/healthz", "/favicon.ico"}
 _PUBLIC_PREFIX = ("/static/",)
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+# Usernames go into a cookie value verbatim, so keep them to characters that survive
+# the trip. Anything else is a configuration mistake, and is dropped with a warning
+# rather than silently producing an account nobody can sign in to.
+_USERNAME_OK = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+# Reads that are NOT "the current status of things", and so stay behind the login even
+# when public viewing is on:
+#   * /api/llm[/id] — the verbatim prompts and replies, which quote the household's
+#     school messages and every rule's reasoning. The Activity feed still shows that a
+#     call happened; reading the transcript is a parent's business.
+#   * /api/hosts/{name}/discover — probes the NAS over SSH for how to start and stop
+#     its services. That is preparation for a change, not a status read.
+_ADMIN_READ_EXACT = {"/api/llm"}
+_ADMIN_READ_PREFIX = ("/api/llm/",)
+_ADMIN_READ_RE = re.compile(r"^/api/hosts/[^/]+/discover$")
+
+
+def parse_users(raw: str) -> dict[str, str]:
+    """`"cliff:pw1, claire:pw2"` -> `{"cliff": "pw1", "claire": "pw2"}`.
+
+    Split on the FIRST colon, so a password may contain colons; entries are separated
+    by commas (or newlines), so a password may not contain a comma.
+    """
+    out: dict[str, str] = {}
+    for entry in (raw or "").replace("\n", ",").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        user, sep, password = entry.partition(":")
+        user, password = user.strip(), password.strip()
+        if not sep or not user or not password:
+            log.warning("WARDEN_USERS: ignoring %r — expected user:password", entry)
+            continue
+        if not _USERNAME_OK.match(user):
+            log.warning("WARDEN_USERS: ignoring %r — a username may only use letters, "
+                        "digits, dot, dash and underscore", user)
+            continue
+        out[user] = password
+    return out
 
 
 class Auth:
+    """The account list, the cookie signing, and the two questions asked of a request:
+    *may it look?* and *may it change something?*"""
+
     def __init__(self, settings: Settings) -> None:
-        self.username = settings.auth_username or "admin"
-        self.password = settings.auth_password or ""
-        self.enabled = bool(self.password)
-        base = settings.auth_secret or f"{self.username}:{self.password}"
-        self._secret = hashlib.sha256(base.encode("utf-8")).digest()
+        accounts = parse_users(settings.auth_users)
+        # the original single-account settings still define an account
+        if settings.auth_password:
+            name = (settings.auth_username or "admin").strip()
+            if _USERNAME_OK.match(name):
+                accounts.setdefault(name, settings.auth_password)
+            else:
+                log.warning("WARDEN_USERNAME %r is not a usable username — ignored", name)
+
+        # keyed by casefolded name (so "Cliff" signs in as "cliff"); the value keeps the
+        # spelling to display, and the password to stamp signatures with
+        self._accounts: dict[str, tuple[str, str]] = {
+            u.casefold(): (u, p) for u, p in accounts.items()
+        }
+        self.enabled = bool(self._accounts)
+        # may a signed-out visitor see the status? (the whole point of the two tiers)
+        self.public_view = bool(settings.public_view)
+
+        derived = "warden|" + "|".join(
+            sorted(f"{k}:{p}" for k, (_, p) in self._accounts.items()))
+        self._secret = hashlib.sha256(
+            (settings.auth_secret or derived).encode("utf-8")).digest()
+
+        # Consecutive failed sign-ins, for the throttle. Counted globally rather than
+        # per-IP on purpose: behind docker bridge networking every request arrives from
+        # the gateway address, so per-IP counting would be per-house anyway — and a
+        # global count is the one a scripted guesser cannot sidestep by changing device.
+        self._fails = 0
+
+    @property
+    def usernames(self) -> list[str]:
+        return sorted(name for name, _ in self._accounts.values())
 
     # ── token ────────────────────────────────────────────────────────────────
-    def _sig(self, username: str) -> str:
-        return hmac.new(self._secret, ("warden|" + username).encode("utf-8"),
+    def _sig(self, key: str) -> Optional[str]:
+        """Signature for a casefolded username, or None if there is no such account.
+
+        Stamped with a hash of that account's own password, so changing one person's
+        password invalidates only their cookies (given a pinned WARDEN_SECRET).
+        """
+        acct = self._accounts.get(key)
+        if acct is None:
+            return None
+        stamp = hashlib.sha256(acct[1].encode("utf-8")).hexdigest()
+        return hmac.new(self._secret, f"warden|{key}|{stamp}".encode("utf-8"),
                         hashlib.sha256).hexdigest()
 
-    def make_token(self) -> str:
-        return f"{self.username}.{self._sig(self.username)}"
+    def make_token(self, username: str) -> str:
+        key = username.casefold()
+        return f"{key}.{self._sig(key) or ''}"
 
-    def _token_valid(self, token: str) -> bool:
-        try:
-            user, sig = token.rsplit(".", 1)
-        except ValueError:
-            return False
-        return user == self.username and hmac.compare_digest(sig, self._sig(user))
+    def _token_user(self, token: str) -> Optional[str]:
+        """The display name this token authenticates, or None if it authenticates nobody."""
+        key, sep, sig = token.rpartition(".")
+        if not sep:
+            return None
+        key = key.casefold()
+        expected = self._sig(key)
+        if expected is None or not hmac.compare_digest(sig, expected):
+            return None
+        return self._accounts[key][0]
 
     # ── checks ───────────────────────────────────────────────────────────────
-    def check_credentials(self, username: str, password: str) -> bool:
-        return (
-            self.enabled
-            and hmac.compare_digest(username or "", self.username)
-            and hmac.compare_digest(password or "", self.password)
-        )
-
-    def check_cookies(self, cookies: Mapping[str, str]) -> bool:
+    def check_credentials(self, username: str, password: str) -> Optional[str]:
+        """The canonical username on a correct sign-in, else None."""
         if not self.enabled:
-            return True
+            return None
+        acct = self._accounts.get((username or "").strip().casefold())
+        if acct is None:
+            return None
+        return acct[0] if hmac.compare_digest(password or "", acct[1]) else None
+
+    # ── sign-in throttle ─────────────────────────────────────────────────────
+    def failure_delay(self) -> float:
+        """Seconds to stall the next sign-in attempt, after repeated failures.
+
+        Nothing at all for the first few — a mistyped password should not be punished —
+        then a doubling wait capped at 8s. That is invisible to a person and ruinous to
+        a script working through a word list.
+        """
+        over = self._fails - 3
+        return 0.0 if over <= 0 else float(min(2 ** min(over, 3), 8))
+
+    def note_attempt(self, ok: bool) -> None:
+        self._fails = 0 if ok else min(self._fails + 1, 32)
+
+    def user_for(self, cookies: Mapping[str, str]) -> Optional[str]:
+        """Who is signed in on this request, or None."""
+        if not self.enabled:
+            return None
         tok = cookies.get(COOKIE)
-        return bool(tok) and self._token_valid(tok)
+        return self._token_user(tok) if tok else None
+
+    def can_control(self, cookies: Mapping[str, str]) -> bool:
+        """May this request change something? (With no accounts set up: yes, anyone.)"""
+        return not self.enabled or self.user_for(cookies) is not None
+
+    def can_view(self, cookies: Mapping[str, str]) -> bool:
+        """May this request see the current state?"""
+        return (not self.enabled) or self.public_view or self.user_for(cookies) is not None
+
+    # kept under its old name — it always meant "is this request allowed to act"
+    def check_cookies(self, cookies: Mapping[str, str]) -> bool:
+        return self.can_control(cookies)
+
+
+def signed_in_user(request: Request) -> Optional[str]:
+    """The account the middleware attached to this request (None when signed out)."""
+    return (request.scope.get("state") or {}).get("warden_user")
+
+
+def actor(request: Request) -> str:
+    """The audit `actor` for a request: `user:cliff`, or plain `user` with no accounts.
+
+    The Activity feed splits an actor on ":" to colour its badge, so a named actor keeps
+    the same "user" colour while finally saying *which* user.
+    """
+    who = signed_in_user(request)
+    return f"user:{who}" if who else "user"
+
+
+def _admin_read(path: str) -> bool:
+    return (path in _ADMIN_READ_EXACT
+            or path.startswith(_ADMIN_READ_PREFIX)
+            or bool(_ADMIN_READ_RE.match(path)))
+
+
+def safe_next(raw: str) -> str:
+    """A redirect target that cannot leave this site.
+
+    Must be one leading slash and nothing that a browser would read as the start of an
+    authority — `//host` is protocol-relative, and several browsers treat `/\host` the
+    same way. Anything else becomes the dashboard.
+    """
+    return raw if (raw.startswith("/") and not raw.startswith(("//", "/\\"))) else "/"
+
+
+def _deny(path: str, method: str, detail: str, status: int = 401):
+    """401 for the SPA's fetches, a redirect to the login page for a browser."""
+    if path.startswith("/api/") or path == "/ws":
+        return JSONResponse({"detail": detail}, status_code=status)
+    nxt = f"?next={quote(path, safe='/')}" if method in _SAFE_METHODS and path != "/" else ""
+    return RedirectResponse(f"/login{nxt}", status_code=303)
 
 
 def make_auth_middleware(auth: Auth):
-    """ASGI HTTP middleware dispatch that enforces `auth` (no-op if disabled)."""
+    """ASGI HTTP middleware dispatch enforcing view/control (no-op with no accounts)."""
 
     async def dispatch(request: Request, call_next):
-        if not auth.enabled:
+        # Attach the signed-in user to the request even when the gate is off, so route
+        # handlers have one place to ask and audit lines read the same either way.
+        user = auth.user_for(request.cookies) if auth.enabled else None
+        request.scope.setdefault("state", {})["warden_user"] = user
+
+        if not auth.enabled or user is not None:
             return await call_next(request)
+
         path = request.url.path
+        method = request.method.upper()
         if path in _PUBLIC_EXACT or path.startswith(_PUBLIC_PREFIX):
             return await call_next(request)
-        if auth.check_cookies(request.cookies):
-            return await call_next(request)
-        # unauthenticated
-        if path.startswith("/api/") or path == "/ws":
-            return JSONResponse({"detail": "authentication required"}, status_code=401)
-        return RedirectResponse("/login", status_code=303)
+
+        # ── nobody is signed in ──────────────────────────────────────────────
+        if not auth.public_view:
+            return _deny(path, method, "sign in to use Warden")
+        if method not in _SAFE_METHODS:
+            return _deny(path, method,
+                         "read-only — sign in to change anything in Warden")
+        if _admin_read(path):
+            return _deny(path, method, "sign in to read this")
+        return await call_next(request)
 
     return dispatch
 
 
 # ── login page (dark, matches the app) ───────────────────────────────────────
-def login_page(error: bool = False) -> str:
+def login_page(error: bool = False, public_view: bool = True, next_url: str = "/") -> str:
     msg = ('<p class="err">Wrong username or password.</p>' if error else "")
+    back = ('<a class="back" href="/">&larr; back to the status page</a>' if public_view else "")
+    # goes straight into value="…" below, so escape it — a `next` carrying a quote is
+    # otherwise an injection point on the one page that is public by definition
+    nxt = html.escape(safe_next(next_url), quote=True)
+    why = ("Anyone can see what Warden is doing. Signing in is what lets you change it."
+           if public_view else "Warden is private on this network.")
     return f"""<!doctype html><html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Warden - sign in</title>
@@ -101,10 +296,11 @@ def login_page(error: bool = False) -> str:
     background: radial-gradient(1200px 600px at 50% -10%, #1b2440 0%, #0b0f1a 60%); color:#e7ecf5; }}
   .card {{ width:min(92vw,380px); background:#131826; border:1px solid #232a3d;
     border-radius:16px; padding:32px 28px; box-shadow:0 20px 60px rgba(0,0,0,.45); }}
-  .brand {{ display:flex; align-items:center; gap:12px; margin-bottom:22px; }}
+  .brand {{ display:flex; align-items:center; gap:12px; margin-bottom:10px; }}
   .brand svg {{ width:36px; height:36px; }}
   .brand h1 {{ font-size:20px; margin:0; font-weight:700; }}
   .brand span {{ display:block; font-size:12px; color:#8b93a7; font-weight:400; }}
+  .why {{ font-size:13px; color:#8b93a7; margin:0; line-height:1.5; }}
   label {{ display:block; font-size:12px; color:#9aa3b8; margin:14px 0 6px; }}
   input {{ width:100%; padding:11px 13px; border-radius:10px; border:1px solid #2b3350;
     background:#0d1120; color:#e7ecf5; font-size:15px; }}
@@ -114,6 +310,9 @@ def login_page(error: bool = False) -> str:
     font-weight:600; cursor:pointer; }}
   button:hover {{ filter:brightness(1.06); }}
   .err {{ color:#ff8a8a; font-size:13px; margin:14px 0 0; }}
+  .back {{ display:block; margin-top:18px; text-align:center; font-size:13px;
+    color:#8b93a7; text-decoration:none; }}
+  .back:hover {{ color:#c3cbdd; }}
 </style></head><body>
   <form class="card" method="post" action="/login">
     <div class="brand">
@@ -122,11 +321,14 @@ def login_page(error: bool = False) -> str:
         stroke-linecap="round" stroke-linejoin="round"/></svg>
       <div><h1>Warden</h1><span>parental control hub</span></div>
     </div>
+    <p class="why">{why}</p>
+    <input type="hidden" name="next" value="{nxt}">
     <label for="u">Username</label>
     <input id="u" name="username" autocomplete="username" autofocus required>
     <label for="p">Password</label>
     <input id="p" name="password" type="password" autocomplete="current-password" required>
     {msg}
     <button type="submit">Sign in</button>
+    {back}
   </form>
 </body></html>"""

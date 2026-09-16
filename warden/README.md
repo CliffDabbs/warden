@@ -247,8 +247,12 @@ under 8 characters, or reads like a streaming excuse ("the kids want Netflix") �
 switches exist for exactly that, and the refusal names the word that tripped it.
 
 **Refused attempts are logged too**, so probing the gate is visible. While protection is off
-the whole app shows a lockout screen naming who turned it off, why, and when. This is
-accountability, not access control; if you need the latter, set `WARDEN_PASSWORD`.
+the whole app shows a lockout screen naming who turned it off, why, and when.
+
+Configure accounts (below) and this gets its teeth: turning protection off then needs a
+sign-in *as well as* a reason, the log names the account rather than a self-declared device
+name, and the lockout screen someone else sees says which person did it. Signed in, the
+device-name question disappears — the account already answers it.
 
 ## Seeing what the model was asked
 
@@ -264,18 +268,59 @@ reading. A retry after bad JSON is its own line, marked *(retry)*, rather than h
 the answer that eventually worked. The last few hundred exchanges are kept; `GET /api/llm`
 and `/api/llm/{id}` are the same thing over the API.
 
-## Sign-in
+## Who may look, and who may change
 
-Set `WARDEN_PASSWORD` (and optionally `WARDEN_USERNAME`, default `admin`) in `.env` to put a
-login in front of everything — the UI, the API, and the live WebSocket. It's a form login and a
-signed session cookie, not HTTP Basic; the cookie lasts ~10 years, so you sign in **once per
-device**. `/healthz` and `/static/` stay public so the container healthcheck and assets still
-work. Leave the password empty for open access (e.g. behind a VPN). "Log out" lives on the
-About tab.
+Two tiers, and the split is the point.
 
-The signing key is derived from the credentials unless you pin `WARDEN_SECRET`, so changing the
-password signs every device out — set `WARDEN_SECRET` to a random string if you'd rather it
-didn't.
+**Anyone on the network may look.** The dashboard, devices, rules, reminders and the whole
+activity feed are open. In a house where everyone lives under these rules, being able to see
+that YouTube is blocked until 4pm settles an argument rather than starting one — and the
+activity feed only works as accountability if the people it holds to account can read it.
+
+**A named account is needed to change anything.** Every toggle, quick action, rule edit,
+device unblock, weekly-target change and the whole-house protection switch needs a signed-in
+user. Set them in `.env`:
+
+```bash
+WARDEN_USERS=cliff:one-long-password,claire:her-own-one
+WARDEN_SECRET=some-random-string      # see below
+```
+
+One entry per person, `user:password`, comma-separated. The **first** colon splits, so a
+password may contain colons but not commas; usernames are letters, digits, dot, dash and
+underscore, and are matched case-insensitively. `WARDEN_USERNAME`/`WARDEN_PASSWORD` still work
+and define one more account, so an existing single-password install keeps running.
+
+**With no accounts at all, Warden is wide open** — it still boots with nothing configured, and
+the About tab says so in amber. That is fine behind a VPN and not fine otherwise.
+
+What you get once accounts exist:
+
+| | signed out | signed in |
+|---|---|---|
+| See the dashboard, devices, rules, reminders, activity | ✅ | ✅ |
+| Live updates over the WebSocket | ✅ | ✅ |
+| Any toggle, quick action, rule, override, target | ❌ 401 | ✅ |
+| Turn all protection off | ❌ 401 | ✅ *(still needs a reason)* |
+| Read an LLM transcript (`/api/llm`) | ❌ 401 | ✅ |
+| `GET /api/hosts/{host}/discover` (SSH probe) | ❌ 401 | ✅ |
+
+The page itself goes read-only rather than disappearing: a band across the top explains it,
+every control is greyed out, and the top bar carries a **Sign in** button. It's a form login
+and a signed session cookie, not HTTP Basic; the cookie lasts ~10 years, so you sign in **once
+per device**. `/healthz` and `/static/` stay public so the container healthcheck and assets
+still work.
+
+Every change is then logged against the account — `user:cliff`, not `user` — and signing in is
+itself a line in the feed. Repeated wrong passwords slow the next attempt down (nothing for the
+first few, then a doubling wait capped at 8s), which is invisible to a person and ruinous to a
+script.
+
+`WARDEN_PUBLIC_VIEW=0` puts the old all-or-nothing wall back: a sign-in needed even to look.
+
+The cookie-signing key is derived from every password unless you pin `WARDEN_SECRET`, so
+changing any one of them signs **everyone** out. Pin it to a random string and changing one
+person's password signs out only that person.
 
 ## Rule-compiler backend — API key *or* your Claude Code login
 
@@ -479,9 +524,16 @@ real and unreachable by DNS: a Fire tablet playing a film it has already downloa
 
 ## Checking it still works
 
+Two offline checks. Neither touches the live instance, the real AdGuard or a model:
+
 ```powershell
-.venv\Scripts\python.exe scripts/test_wake_semantics.py   # offline; guards the wake-up rules
+.venv\Scripts\python.exe scripts/test_wake_semantics.py   # guards the wake-up rules
+.venv\Scripts\python.exe scripts/test_access_control.py   # guards the view/control split
 ```
+
+`test_access_control.py` builds the real app against a throwaway SQLite file and the fake
+AdGuard, then tries **every** mutating route signed out — the list swept out of the app's own
+OpenAPI schema, so a route added later is covered without anyone remembering to add it here.
 
 `scripts/smoke.py` exercises the API end to end, but **it mutates whatever it points at** —
 its last step sets `kids/youtube = allowed` and never restores it, and the Atom run it does
@@ -509,7 +561,9 @@ $env:ADGUARD_MODE="fake"; $env:WARDEN_PORT="8099"; $env:WARDEN_DB="data/smoke.db
 | AdGuard | `GET/POST/DELETE /api/adguard/rules` |
 | Other | `GET /ws` (live) · `GET /healthz` · `GET/POST /login` · `GET /logout` |
 
-Full contract in `INTERFACES.md`.
+With accounts configured, every `POST`/`PUT`/`DELETE` above answers **401** without a session
+cookie, as do `GET /api/llm[/{id}]` and `GET /api/hosts/{host}/discover`. Every other `GET`,
+and `/ws`, stay open. Full contract in `INTERFACES.md`.
 
 ## Security & scope
 

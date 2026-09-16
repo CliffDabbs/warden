@@ -135,6 +135,17 @@ sources:
       # they are read from the profile (baseYearGroup) and the active enrolment.
       weekly_island_target: 19
       require_assignments_done: true     # also require parent-set work not left unstarted
+      # The quality bar an island must clear to count toward the counts above at all.
+      # Added after Luke was seen clicking through islands as fast as possible just to
+      # move the counter and unblock streaming (2/8 correct in 10s on one, per the Atom
+      # results page) — a completed island that scored below accuracy_target OR took
+      # less than min_seconds_per_island of session time is excluded from
+      # islands_completed_today/this-week and daily_complete, though it still shows in
+      # the activity feed and trips atom.luke.rushed_today so it's visible, not just
+      # silently discarded. Tune min_seconds_per_island once you've seen real timings —
+      # 60s is a starting floor, not a measured one.
+      accuracy_target: 0.70
+      min_seconds_per_island: 60
   weduc:
     adapter: weduc
     display_name: "Weduc / ReachMoreParents"
@@ -312,6 +323,16 @@ signals:
     source: atom
     subject: luke
     describe: "Parent-set Atom work Luke has not started"
+  - key: "atom.luke.accuracy_today"
+    type: number
+    source: atom
+    subject: luke
+    describe: "Average score (0-1) across islands Luke completed today, flagged ones included"
+  - key: "atom.luke.rushed_today"
+    type: bool
+    source: atom
+    subject: luke
+    describe: "True if an island today was completed with low accuracy or too little time to have been genuine — didn't count toward the target"
   - key: "weduc.luke.forms_outstanding"
     type: number
     source: weduc

@@ -323,7 +323,7 @@ class RuleEvaluator:
                     svc = self.ctx.config.managed_service(act.service)
                     if svc is None or self.ctx.hosts is None:
                         continue
-                    await self.ctx.hosts.set_running(svc, act.running)
+                    await self.ctx.hosts.set_running(svc, act.running, f"rule:{rule.id}")
                     target = f"{act.service}={'running' if act.running else 'stopped'}"
                 else:
                     continue

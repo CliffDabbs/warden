@@ -20,10 +20,15 @@ Endpoints used (GET, cookie-auth):
   /ms_subscriptions/students/{sid}/enrolments      the course the plan belongs to
 
 Signals for `subject` (ctx.subject or "luke"):
-  atom.<subject>.daily_complete           (bool)   did the set work + activity today
-  atom.<subject>.islands_completed_today  (number) islands completed today
+  atom.<subject>.daily_complete           (bool)   did the set work + GENUINE activity today
+  atom.<subject>.islands_completed_today  (number) GENUINE islands completed today
   atom.<subject>.islands_due_today        (number) today's share of the weekly target
   atom.<subject>.assignments_outstanding  (number) parent-set work not yet started
+  atom.<subject>.accuracy_today           (number) avg score (0..1) across islands done
+                                                    today; absent if none carried a score
+  atom.<subject>.rushed_today             (bool)   an island today was completed with low
+                                                    accuracy or suspiciously little time —
+                                                    clicking through rather than doing it
 
 The weekly target is ATOM'S OWN, read from `learning-journey-targets`: per subject, for
 this child's year group and course, for this ISO week. It is the number Luke's dashboard
@@ -33,6 +38,15 @@ plan, exactly as the dashboard counts it, so the target is islands + mock tests 
 finished mock counts toward the week. A parent override for this week still wins, and the
 configured `weekly_island_target` is only the fallback for a plan we cannot read. `_pace`
 derives today's share from whichever number won — see `_target_block`.
+
+An island only counts toward that target if it clears a quality bar (`_island_quality`):
+scoring at least `accuracy_target` (default 0.70) AND taking at least
+`min_seconds_per_island` (default 60s) of session time. Either check failing means the
+island doesn't advance today's/this week's count or `daily_complete` — a child clicking
+through as fast as possible to unblock streaming no longer gets credit for it — but it
+still shows up in the activity feed and the `rushed_today` signal, marked as flagged and
+excluded, so the click-through is visible rather than silently rewarded OR silently
+dropped. A missing score or missing timestamps counts as unknown, never as a fail.
 
 Items:
   kind "activity"   — a completed island (external_id atom:island:<id_island_progression>)
@@ -536,11 +550,24 @@ class Adapter(SourceAdapter):
         today = datetime.now(tz).date()
         since = _parse_dt(ctx.since_cursor)
 
+        accuracy_target, min_seconds = self._quality_options(ctx)
         completed = [i for i in islands if i.get("status") == "completed" and i.get("dateCompleted")]
-        completed_today = [
-            i for i in completed
-            if (dt := _parse_dt(i["dateCompleted"])) and dt.astimezone(tz).date() == today
-        ]
+        quality = {id(i): self._island_quality(i, accuracy_target, min_seconds) for i in completed}
+
+        def _in_range(items: list[dict[str, Any]], start, end) -> list[dict[str, Any]]:
+            return [i for i in items if (dt := _parse_dt(i["dateCompleted"]))
+                    and start <= dt.astimezone(tz).date() <= end]
+
+        # Islands still SHOW UP here whatever their quality — completed is the raw truth
+        # of what happened. It's only the *_today/*_week counts below that filter to
+        # genuine ones, which is what daily_complete and the weekly pace are judged from.
+        today_all = _in_range(completed, today, today)
+        completed_today = [i for i in today_all if not quality[id(i)]["flagged"]]
+        flagged_today = [i for i in today_all if quality[id(i)]["flagged"]]
+        scored_today = [quality[id(i)]["score"] for i in today_all
+                        if quality[id(i)]["score"] is not None]
+        accuracy_today = round(sum(scored_today) / len(scored_today), 3) if scored_today else None
+
         assignments = [r for r in resources if _is_parent_set(r)]
         outstanding = [r for r in assignments if not r.get("started")]
 
@@ -548,12 +575,13 @@ class Adapter(SourceAdapter):
         # moves week to week, so the daily bar is derived from it (see _pace) rather than
         # fixed; daily_target_islands is only the fallback for a week with no target at
         # all. A mock test set for the week counts as one item of it, as Atom counts it.
+        # An island only joins these GENUINE counts if it clears the quality bar
+        # (_island_quality) — a low-accuracy or suspiciously fast completion is excluded
+        # here (see flagged_today/flagged_week) even though it still shows in the feed.
         week_start = today - timedelta(days=today.weekday())           # Monday
-        completed_week = [
-            i for i in completed
-            if (dt := _parse_dt(i["dateCompleted"]))
-            and week_start <= dt.astimezone(tz).date() <= today
-        ]
+        week_all = _in_range(completed, week_start, today)
+        completed_week = [i for i in week_all if not quality[id(i)]["flagged"]]
+        flagged_week = [i for i in week_all if quality[id(i)]["flagged"]]
         mocks_week = _mocks_finished(mocks, tz, week_start, today)
         mocks_today = _mocks_finished(mocks, tz, today, today)
         done_week = len(completed_week) + len(mocks_week)
@@ -577,12 +605,20 @@ class Adapter(SourceAdapter):
         recent.sort(key=lambda i: _parse_dt(i["dateCompleted"]) or utcnow(), reverse=True)
         for isl in recent[:50]:
             dt = _parse_dt(isl.get("dateCompleted"))
+            q = quality.get(id(isl)) or self._island_quality(isl, accuracy_target, min_seconds)
+            body = "Completed" + (f" · {dt.astimezone(tz):%d %b %H:%M}" if dt else "")
+            if q["score"] is not None:
+                body += f" · scored {q['score']:.0%}"
+            if q["flagged"]:
+                body += f" · ⚠ didn't count toward today's target ({q['reason']})"
             items.append(Item(
                 source_id="atom", subject_ids=[subject],
                 external_id=f"atom:island:{isl.get('id_island_progression') or isl.get('title')}",
                 kind="activity", title=str(isl.get("title") or "Atom activity"),
-                body_text="Completed" + (f" · {dt.astimezone(tz):%d %b %H:%M}" if dt else ""),
-                occurred_at=dt, audience_tags=["practice"], raw=isl,
+                body_text=body,
+                occurred_at=dt,
+                audience_tags=(["practice", "flagged"] if q["flagged"] else ["practice"]),
+                raw=isl,
             ))
         # assignment items: parent-set work (surface started/not-started + due)
         for res in assignments:
@@ -610,7 +646,9 @@ class Adapter(SourceAdapter):
                          "weekly_target": weekly,
                          "weekly_target_origin": origin,
                          "completed_week_to_date": done_week,
-                         "assignments_outstanding": len(outstanding)}),
+                         "assignments_outstanding": len(outstanding),
+                         "flagged_today": len(flagged_today),
+                         "flagged_this_week": len(flagged_week)}),
             Signal(key=f"atom.{subject}.islands_completed_today", value=len(completed_today),
                    type=SignalType.number, source="atom", subject=subject),
             # The bar the daily_complete signal is judged against today — published so
@@ -626,6 +664,23 @@ class Adapter(SourceAdapter):
             Signal(key=f"atom.{subject}.assignments_outstanding", value=len(outstanding),
                    type=SignalType.number, source="atom", subject=subject),
         ]
+        if accuracy_today is not None:
+            signals.append(Signal(
+                key=f"atom.{subject}.accuracy_today", value=accuracy_today,
+                type=SignalType.number, source="atom", subject=subject,
+                meta={"accuracy_target": accuracy_target,
+                      "islands_scored_today": len(scored_today)}))
+        # The alert half of the ask: even when the day's count still met its target
+        # (or happened to score above the bar), this says outright that something
+        # today looked like a click-through rather than genuine work.
+        signals.append(Signal(
+            key=f"atom.{subject}.rushed_today", value=bool(flagged_today),
+            type=SignalType.bool, source="atom", subject=subject,
+            meta={"accuracy_target": accuracy_target,
+                  "min_seconds_per_island": min_seconds,
+                  "flagged_islands_today": [
+                      {"title": i.get("title"), "reason": quality[id(i)]["reason"]}
+                      for i in flagged_today]}))
 
         cursor = last.isoformat() if last else ctx.since_cursor
         mode = "live" if live else "fixtures"
@@ -637,6 +692,11 @@ class Adapter(SourceAdapter):
             wk += " (your target)"
         detail = (f"{mode}: {done_today}/{due_today} due today, {wk}, "
                   f"{len(outstanding)} set-work outstanding")
+        if flagged_today:
+            detail += (f" · ⚠ {len(flagged_today)} island(s) today didn't count "
+                       "(low accuracy/rushed): "
+                       + ", ".join(f"{i.get('title', '?')} ({quality[id(i)]['reason']})"
+                                   for i in flagged_today))
         if warning:
             detail += f" — {warning}"
         state = self._state_of_play(ctx, islands, resources, scores, mocks, plan)
@@ -651,6 +711,75 @@ class Adapter(SourceAdapter):
 
     # ── "state of play" for the dynamic LLM evaluator ────────────────────────
     _SESSION_CAP_MIN = 45.0        # a practice session left open shouldn't count as hours
+    _DEFAULT_ACCURACY_TARGET = 0.70          # islands scoring below this don't count
+    _DEFAULT_MIN_SECONDS_PER_ISLAND = 60.0   # islands finished faster than this don't count
+
+    @staticmethod
+    def _quality_options(ctx: SourceContext) -> tuple[float, float]:
+        """(accuracy_target, min_seconds_per_island) from config, with sane defaults."""
+        def _f(key: str, default: float) -> float:
+            try:
+                return float(ctx.options.get(key, default))
+            except (TypeError, ValueError):
+                return default
+        return (_f("accuracy_target", Adapter._DEFAULT_ACCURACY_TARGET),
+                _f("min_seconds_per_island", Adapter._DEFAULT_MIN_SECONDS_PER_ISLAND))
+
+    @classmethod
+    def _island_minutes(cls, isl: dict[str, Any]) -> Optional[float]:
+        """Elapsed minutes across this island's session(s) with usable timestamps, each
+        capped at _SESSION_CAP_MIN before summing (a session left open shouldn't read as
+        hours of work). None when no session has both a start and a completion time."""
+        total, found = 0.0, False
+        for s in (isl.get("sessions") or []):
+            st, cp = _parse_dt(s.get("started")), _parse_dt(s.get("completed"))
+            if not (st and cp):
+                continue
+            mins = (cp - st).total_seconds() / 60.0
+            if mins <= 0:
+                continue
+            total += min(mins, cls._SESSION_CAP_MIN)
+            found = True
+        return round(total, 2) if found else None
+
+    @staticmethod
+    def _island_score(isl: dict[str, Any]) -> Optional[float]:
+        """The most recently recorded score (0..1) for this island — None when Atom
+        hasn't returned one for any of its sessions."""
+        score = None
+        for s in (isl.get("sessions") or []):
+            v = s.get("score")
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                score = float(v)
+        return score
+
+    @classmethod
+    def _island_quality(cls, isl: dict[str, Any],
+                        accuracy_target: float, min_seconds: float) -> dict[str, Any]:
+        """Does this completed island look like real work, or a click-through — answered
+        fast enough and carelessly enough to move the counter without doing the island?
+
+        Two independent tells, either enough on its own to flag it: a recorded score
+        below `accuracy_target`, or total session time under `min_seconds`. A missing
+        score or missing timestamps is unknown, not a pass or a fail — Warden never
+        guesses at what Atom hasn't told it, so an island with no data on either front
+        is never flagged for it.
+        """
+        minutes = cls._island_minutes(isl)
+        score = cls._island_score(isl)
+        low_accuracy = score is not None and score < accuracy_target
+        rushed = minutes is not None and (minutes * 60.0) < min_seconds
+        reasons = []
+        if low_accuracy:
+            reasons.append(f"scored {score:.0%} (target {accuracy_target:.0%})")
+        if rushed:
+            reasons.append(f"done in {minutes * 60:.0f}s (floor {min_seconds:.0f}s)")
+        return {
+            "minutes": minutes, "score": score,
+            "low_accuracy": low_accuracy, "rushed": rushed,
+            "flagged": low_accuracy or rushed,
+            "reason": "; ".join(reasons),
+        }
 
     @staticmethod
     def _target_block(ctx: SourceContext, week_start, today, completed: int,
@@ -765,15 +894,16 @@ class Adapter(SourceAdapter):
             if row.get("id_subject") is not None and row.get("subjectTitle"):
                 subj_names[row["id_subject"]] = row["subjectTitle"]
 
+        accuracy_target, min_seconds = self._quality_options(ctx)
         per_day: dict[Any, dict[str, Any]] = {}
 
         def day_entry(d: Any) -> dict[str, Any]:
-            return per_day.setdefault(d, {"minutes": 0.0, "islands": []})
+            return per_day.setdefault(d, {"minutes": 0.0, "islands": [], "genuine_count": 0})
 
         for isl in islands:
             if isl.get("status") != "completed":
                 continue
-            isl_minutes = 0.0
+            q = self._island_quality(isl, accuracy_target, min_seconds)
             for s in (isl.get("sessions") or []):
                 st, cp = _parse_dt(s.get("started")), _parse_dt(s.get("completed"))
                 if not (st and cp):
@@ -785,7 +915,6 @@ class Adapter(SourceAdapter):
                 # minutes land on the day they were actually worked
                 e = day_entry(cp.astimezone(tz).date())
                 e["minutes"] = round(e["minutes"] + mins, 1)
-                isl_minutes += mins
             # An island COUNTS on the day Atom says it was completed — the same fact the
             # islands_completed_today signal and the weekly target are counted from, so
             # the state and the signals cannot disagree (a session running past midnight,
@@ -799,8 +928,13 @@ class Adapter(SourceAdapter):
             e["islands"].append({"title": isl.get("title"),
                                  "subject": subj_names.get(isl.get("id_course_subject"),
                                                            isl.get("id_course_subject")),
-                                 "minutes": round(isl_minutes, 1),
+                                 "minutes": q["minutes"],
+                                 "score": q["score"],
+                                 "counts_toward_target": not q["flagged"],
+                                 "flag_reason": q["reason"] or None,
                                  "at": done.astimezone(tz).strftime("%H:%M")})
+            if not q["flagged"]:
+                e["genuine_count"] += 1
         days = sorted(per_day, reverse=True)
         last = days[0] if days else None
         assignments = [
@@ -813,25 +947,38 @@ class Adapter(SourceAdapter):
         # Week-to-date, Monday-anchored. Rules commonly set a weekly island target with a
         # pro-rata daily expectation, so hand over the running total and the day index
         # rather than making the model work out where the week started and add it up.
+        def _accuracy(entries: list[dict[str, Any]]) -> Optional[float]:
+            scored = [e["score"] for e in entries if e.get("score") is not None]
+            return round(sum(scored) / len(scored), 3) if scored else None
+
         week_start = today - timedelta(days=today.weekday())      # Monday
         week_days = [d for d in per_day if week_start <= d <= today]
-        wk_islands = sum(len(per_day[d]["islands"]) for d in week_days)
+        # GENUINE counts drive the target/pace math below; the raw count (every island
+        # that was completed, flagged or not) stays alongside for visibility.
+        wk_islands = sum(per_day[d]["genuine_count"] for d in week_days)
+        wk_islands_raw = sum(len(per_day[d]["islands"]) for d in week_days)
         wk_minutes = round(sum(per_day[d]["minutes"] for d in week_days), 1)
-        today_entry = per_day.get(today, {"minutes": 0.0, "islands": []})
+        today_entry = per_day.get(today, {"minutes": 0.0, "islands": [], "genuine_count": 0})
+        today_flagged = [i for i in today_entry["islands"] if not i["counts_toward_target"]]
+        week_islands_all = [i for d in week_days for i in per_day[d]["islands"]]
         mocks_week = _mocks_finished(mocks, tz, week_start, today)
         mocks_today = _mocks_finished(mocks, tz, today, today)
         target = self._target_block(ctx, week_start, today, wk_islands,
-                                    len(today_entry["islands"]), plan,
+                                    today_entry["genuine_count"], plan,
                                     len(mocks_week), len(mocks_today))
         requirement = target.get("todays_requirement") or {}
 
         state: dict[str, Any] = {
             "source": "atom", "subject": ctx.subject or "luke",
             "now": now.strftime("%Y-%m-%d %H:%M (%A)"),
-            # what today asks for, next to what today has actually done
+            # what today asks for, next to what today has actually done. "islands" here
+            # lists EVERY island completed today, flagged ones included (each says why),
+            # so a rule can see the full picture rather than just the count that counted.
             "today": {"date": str(today), **today_entry,
                       "islands_due_today": requirement.get("islands_due_today"),
-                      "still_to_do_today": requirement.get("still_to_do_today")},
+                      "still_to_do_today": requirement.get("still_to_do_today"),
+                      "accuracy": _accuracy(today_entry["islands"]),
+                      "flagged": today_flagged},
             "last_active_day": ({"date": str(last), **per_day[last]} if last else None),
             "recent_days_minutes": {str(d): per_day[d]["minutes"] for d in days[:7]},
             "week_to_date": {
@@ -839,15 +986,27 @@ class Adapter(SourceAdapter):
                 "day_of_week": today.strftime("%A"),
                 "day_index_mon_is_1": today.weekday() + 1,
                 "islands_completed": wk_islands,
+                "islands_completed_raw": wk_islands_raw,
                 "mock_tests_completed": len(mocks_week),
                 # the target is measured in plan items: Atom's plan counts a mock test as
                 # one of them, so the week's tally does too
                 "plan_items_completed": wk_islands + len(mocks_week),
                 "minutes": wk_minutes,
-                "by_day": {str(d): {"islands": len(per_day[d]["islands"]),
+                "accuracy": _accuracy(week_islands_all),
+                "by_day": {str(d): {"islands": per_day[d]["genuine_count"],
+                                    "islands_raw": len(per_day[d]["islands"]),
                                     "minutes": per_day[d]["minutes"]}
                            for d in sorted(week_days)},
                 "target": target,
+                "quality_bar": {
+                    "accuracy_target": accuracy_target,
+                    "min_seconds_per_island": min_seconds,
+                    "note": ("An island counts toward islands_completed/plan_items_completed "
+                             "above only if it scored at least accuracy_target AND took at "
+                             "least min_seconds_per_island of session time — otherwise it's "
+                             "in islands_completed_raw and the day's island list (flagged) "
+                             "but not in the counts the target is judged against."),
+                },
             },
             "assignments_parent_set": assignments,
             "totals": {"islands_completed_all_time":

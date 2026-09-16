@@ -45,8 +45,12 @@ portal session → each source runs offline fixtures on demand. What you lose wi
 LLM backend is specifically the **AI-evaluated rules** and the newsletter reading; the
 clock-driven rules and the whole control surface carry on.
 
-Set `WARDEN_PASSWORD` in `.env` if you want a login in front of it — it is **open access
-by default**, which is fine behind a VPN and not fine otherwise.
+**Anyone may look; an account is needed to change.** Set `WARDEN_USERS=cliff:pw,claire:pw`
+in `.env` and the status stays open to everyone on the network while every control — toggles,
+rules, overrides, the whole-house protection switch — needs a sign-in, and the activity log
+records which person made each change. With no accounts set it is **wide open by default**,
+which is fine behind a VPN and not fine otherwise. See
+[the accounts section](warden/README.md#who-may-look-and-who-may-change).
 
 ## What's in the repo
 

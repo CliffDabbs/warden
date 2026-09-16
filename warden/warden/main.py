@@ -6,6 +6,7 @@ is exposed to routers as request.app.state.ctx.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 from pathlib import Path
@@ -17,7 +18,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from .auth import COOKIE, MAX_AGE, Auth, login_page, make_auth_middleware
+from .auth import COOKIE, MAX_AGE, Auth, login_page, make_auth_middleware, safe_next
 from .config import Settings, load_config
 from .context import AppContext
 from .db import DB
@@ -108,7 +109,8 @@ def build_app() -> FastAPI:
     app = FastAPI(title="Warden", version="0.1.0", lifespan=lifespan)
     app.state.ctx = ctx
 
-    # login gate (no-op when no WARDEN_PASSWORD is set) — must wrap everything
+    # The view/control gate (no-op when no accounts are configured) — must wrap
+    # everything, so no router can be reached without passing it.
     app.middleware("http")(make_auth_middleware(ctx.auth))
 
     # routers
@@ -146,28 +148,44 @@ def build_app() -> FastAPI:
             html = html.replace(asset, f"{asset}?v={stamp}")
         return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
-    # ── auth routes (active only when a password is configured) ───────────────
+    # ── auth routes (meaningful only when accounts are configured) ────────────
     @app.get("/login", response_class=HTMLResponse)
     async def login_get(request: Request) -> HTMLResponse:
-        if ctx.auth.check_cookies(request.cookies):        # already signed in
-            return RedirectResponse("/", status_code=303)
-        return HTMLResponse(login_page())
+        nxt = safe_next(request.query_params.get("next", "/"))
+        if ctx.auth.user_for(request.cookies):             # already signed in
+            return RedirectResponse(nxt, status_code=303)
+        return HTMLResponse(login_page(public_view=ctx.auth.public_view, next_url=nxt))
 
     @app.post("/login")
     async def login_post(request: Request):
         form = parse_qs((await request.body()).decode("utf-8"))
         user = (form.get("username") or [""])[0]
         pw = (form.get("password") or [""])[0]
-        if ctx.auth.check_credentials(user, pw):
-            resp = RedirectResponse("/", status_code=303)
-            resp.set_cookie(COOKIE, ctx.auth.make_token(), max_age=MAX_AGE,
+        nxt = safe_next((form.get("next") or ["/"])[0])
+        delay = ctx.auth.failure_delay()      # slow a scripted guesser to a crawl
+        if delay:
+            await asyncio.sleep(delay)
+        who = ctx.auth.check_credentials(user, pw)
+        ctx.auth.note_attempt(bool(who))
+        if who:
+            resp = RedirectResponse(nxt, status_code=303)
+            resp.set_cookie(COOKIE, ctx.auth.make_token(who), max_age=MAX_AGE,
                             httponly=True, samesite="lax", path="/")
+            # Signing in is what lets someone change the house's controls, so it is
+            # itself worth a line in the feed — "who was holding the keys at 8pm".
+            await ctx.audit(f"user:{who}", "sign_in", "", "signed in")
             return resp
-        return HTMLResponse(login_page(error=True), status_code=401)
+        await ctx.audit("user", "sign_in_failed", "",
+                        f"wrong credentials for \"{user[:40]}\"", ok=False)
+        return HTMLResponse(
+            login_page(error=True, public_view=ctx.auth.public_view, next_url=nxt),
+            status_code=401)
 
     @app.get("/logout")
-    async def logout() -> RedirectResponse:
-        resp = RedirectResponse("/login", status_code=303)
+    async def logout(request: Request) -> RedirectResponse:
+        # Back to the dashboard when anyone may look at it — signing out drops you to
+        # the read-only view, which is the normal place to be.
+        resp = RedirectResponse("/" if ctx.auth.public_view else "/login", status_code=303)
         resp.delete_cookie(COOKIE, path="/")
         return resp
 

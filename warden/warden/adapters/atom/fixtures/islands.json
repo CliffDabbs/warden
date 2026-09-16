@@ -20,6 +20,17 @@
     "sessions": [{"id_question_session": "qs_ss_1", "sessionHash": "b2c1", "completed": true, "score": 0.90}]
   },
   {
+    "title": "Jumbled Sentences",
+    "type": "practice",
+    "status": "completed",
+    "today": true,
+    "id_island_progression": "prog_js_007",
+    "id_course_atom": "atom_eng_12",
+    "id_course_subject": 235,
+    "_note": "2/8 correct — demonstrates the accuracy quality bar: below accuracy_target so it's flagged and excluded from today's count even though the demo harness (see _collect_fixtures) stamps it with a normal 16-minute session, not a rushed one.",
+    "sessions": [{"id_question_session": "qs_js_1", "sessionHash": "c3d2", "completed": true, "score": 0.25}]
+  },
+  {
     "title": "Reading Comprehension: 'The Iron Man'",
     "type": "practice",
     "status": "completed",

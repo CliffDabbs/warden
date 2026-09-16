@@ -103,7 +103,14 @@ class HostControl:
         return {"id": svc.id, "running": running, "configured": True,
                 "detail": (out or err or f"exit {code}")[:200]}
 
-    async def set_running(self, svc: ManagedServiceConfig, running: bool) -> dict[str, Any]:
+    async def set_running(self, svc: ManagedServiceConfig, running: bool,
+                          who: str = "user") -> dict[str, Any]:
+        """Start or stop a managed service, audited as `who`.
+
+        The caller names itself because the same lever is pulled from three places —
+        a person pressing the switch, a scheduled rule, the dynamic evaluator — and the
+        feed is unreadable if the nightly Plex stop claims to have been a person.
+        """
         host = self.ctx.config.host(svc.host)
         if host is None:
             raise RuntimeError(f"unknown host '{svc.host}'")
@@ -112,7 +119,7 @@ class HostControl:
         detail = (out or err or f"exit {code}")[:300]
         ok = code == 0
         await self.ctx.audit(
-            "user", "host_service", f"{svc.id}={'running' if running else 'stopped'}",
+            who, "host_service", f"{svc.id}={'running' if running else 'stopped'}",
             detail, ok=ok)
         self._status_cache.pop(svc.id, None)
         if not ok:

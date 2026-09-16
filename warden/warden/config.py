@@ -20,6 +20,14 @@ from .models import (
 )
 
 
+def _flag(name: str, default: bool) -> bool:
+    """An env var read as a boolean. Unset (or empty) keeps the default."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 class Settings(BaseModel):
     adguard_url: str = "http://10.7.11.29"
     adguard_user: str = ""
@@ -46,10 +54,15 @@ class Settings(BaseModel):
     # due) before deciding without it. Data first, decisions second — but a hung scrape
     # must delay a decision, never strand it.
     collect_wait_sec: int = 180
-    # basic auth — a static login gate. Enabled iff auth_password is non-empty.
+    # Login gate. Two tiers: anyone may LOOK, a named account is needed to CHANGE.
+    # Enabled iff at least one account exists — auth_users, or the single
+    # auth_username/auth_password pair that predates it.
+    auth_users: str = ""                # "cliff:pw1,claire:pw2" (the first colon splits)
     auth_username: str = "admin"
     auth_password: str = ""
     auth_secret: str = ""               # cookie-signing key; derived from creds if unset
+    # May a signed-out visitor see the status? Off = the old all-or-nothing gate.
+    public_view: bool = True
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -69,9 +82,11 @@ class Settings(BaseModel):
             collect_wait_sec=int(os.getenv("WARDEN_COLLECT_WAIT_SEC", "180")),
             llm_backend=os.getenv("WARDEN_LLM", "auto"),
             claude_cli=os.getenv("WARDEN_CLAUDE_CLI", "claude"),
+            auth_users=os.getenv("WARDEN_USERS", ""),
             auth_username=os.getenv("WARDEN_USERNAME", "admin"),
             auth_password=os.getenv("WARDEN_PASSWORD", ""),
             auth_secret=os.getenv("WARDEN_SECRET", ""),
+            public_view=_flag("WARDEN_PUBLIC_VIEW", True),
         )
 
 

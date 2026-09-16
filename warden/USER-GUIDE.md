@@ -63,7 +63,7 @@ If `adguard_mode` says `fake`, see §7.
 | **Rules** | Write, preview, enable/disable and delete rules. Shows each rule's compiled form and, for dynamic rules, the reason behind its last decision. |
 | **Sources** | Atom, Weduc and ParentPay: last run, next run, health. **Run live** fetches for real; **Fixtures** runs the offline sample. The **Signals** panel at the bottom shows every signal's live value and lets you push one by hand. |
 | **Activity** | Every action taken, who or what caused it, and why. This is where you look when something changed unexpectedly. |
-| **About** | Which AdGuard mode and which LLM backend are active. "Log out" lives here. |
+| **About** | Which AdGuard mode and which LLM backend are active, who can change things, and where you sign in or out. |
 
 The dot next to the tabs is the live WebSocket — green *live*, grey *reconnecting*. Grey
 doesn't mean stale: the page falls back to polling every five seconds and reconnects on its
@@ -657,6 +657,54 @@ filtering is exactly the right tool and nothing bypasses it by IP.
 
 ---
 
+## 7b. Who can look, and who can change
+
+Warden has two tiers, and the split is deliberate.
+
+**Anyone on the network can look.** Every tab — the switches, the devices, the rules, the
+Reminders page, the whole Activity feed — is readable without signing in. A kid who wants
+to know when YouTube comes back can find out without asking, and the Activity feed only
+works as accountability if the people it holds to account can read it.
+
+**Changing anything needs an account.** Set them in `.env` (§8):
+
+```bash
+WARDEN_USERS=cliff:one-long-password,claire:her-own-one
+WARDEN_SECRET=some-random-string
+```
+
+Then restart. One entry per person, `user:password`, comma-separated; the **first** colon
+splits, so a password may contain colons but not commas. Names are case-insensitive.
+
+**Without a sign-in** the page tells you so — a band across the top, every switch and button
+greyed out, and a **Sign in** button in the top bar. Nothing is hidden; nothing works.
+
+**Signed in** the top bar shows your name, everything comes back to life, and every change
+you make is logged as `user:<you>` — so "who unblocked Netflix at 9pm" has a real answer,
+not a device name somebody typed. Signing in is itself a line in the feed. The session
+cookie lasts about ten years: **once per device**, then never again.
+
+Things that stay shut to a signed-out viewer, beyond the controls: the **prompt ⤢**
+transcripts in Activity (they quote the school messages verbatim), and the SSH probe behind
+the Whole-house services card. The feed still shows *that* a model was called.
+
+A few practical notes:
+
+- **Nothing to set up is a valid choice.** With no accounts at all, Warden runs exactly as
+  it always has — everyone can change everything — and the About tab says so in amber.
+- **Repeated wrong passwords get slower.** Nothing for the first few, then a doubling wait
+  up to 8 seconds. A person won't notice; a script working through a word list will.
+- **Pin `WARDEN_SECRET`.** Left unset, the cookie key is derived from every password, so
+  changing one signs everyone out. Pinned to a random string, changing one person's password
+  signs out only that person.
+- **To go back to all-or-nothing**, set `WARDEN_PUBLIC_VIEW=0` — then even looking needs a
+  sign-in.
+- **The reason gate still applies** on top of the login (§10). Being signed in is not a
+  licence to turn the whole house's filtering off without saying why; it just means the log
+  knows who did.
+
+---
+
 ## 8. Settings reference (`.env`)
 
 | Key | Notes |
@@ -669,9 +717,11 @@ filtering is exactly the right tool and nothing bypasses it by IP.
 | `WARDEN_EVAL_INTERVAL_MIN` | Dynamic-rule tick, in minutes. |
 | `WARDEN_EVAL_MODEL` | Model for dynamic-rule evaluation only (currently `claude-sonnet-5`); blank = use `WARDEN_LLM_MODEL`. |
 | `WARDEN_COLLECT_WAIT_SEC` | How long an evaluation waits for a running or overdue source collection before deciding without it. Default 180 — **per source**. |
-| `WARDEN_PASSWORD` | Set it to put a login in front of everything. Empty = open access. |
-| `WARDEN_USERNAME` | The name you type at that login. Defaults to `admin`. |
-| `WARDEN_SECRET` | Pins the cookie-signing key. Unset, it's derived from the credentials — so changing the password signs every device out. |
+| `WARDEN_USERS` | The accounts allowed to **change** things: `cliff:pw1,claire:pw2`. The first colon splits (a password may contain colons, not commas). Empty = nobody signs in and everyone can change everything. |
+| `WARDEN_PASSWORD` | The older single account; still works, and adds one more. Empty = not used. |
+| `WARDEN_USERNAME` | The name for that one. Defaults to `admin`. |
+| `WARDEN_PUBLIC_VIEW` | `1` (default) = anyone may see the status, only an account may change it. `0` = the old wall — a sign-in needed even to look. |
+| `WARDEN_SECRET` | Pins the cookie-signing key. Unset, it's derived from every password — so changing any one of them signs *everyone* out. Pinned, changing one password signs out only that person. |
 | `WEDUC_USERNAME` / `WEDUC_PASSWORD` | Weduc sign-in. Atom and ParentPay need no credentials here (§4). |
 | `QNAP_SSH_USER` / `QNAP_SSH_PASS` | SSH login for the whole-house services in §7. Unset = the card shows `?`. |
 | `WARDEN_CLAUDE_CLI` | Name of the `claude` binary for `WARDEN_LLM=cli`. Default `claude`. |
@@ -725,9 +775,12 @@ all at once. It stays available, because filtering occasionally breaks something
   protection is off names who turned it off, why, and when.
 - **Warden stays locked until protection is back on.** Re-enabling needs no reason.
 
-This is accountability, not access control — anyone in the house can still type a
-reason and switch it off. If it keeps happening, set `WARDEN_PASSWORD` (§8) and the
-whole dashboard needs a login first.
+Without accounts this is accountability, not access control — anyone in the house can
+type a reason and switch it off. **Set `WARDEN_USERS` (§8) and it becomes both**: the
+switch needs a sign-in as well as a reason, the log names the account rather than a
+typed-in device name, and the lockout screen the rest of the house sees says which
+person did it. Signed in, Warden stops asking for a device name — the account is the
+answer. Everyone can still *see* the dashboard; that part is deliberate.
 
 ---
 
@@ -750,8 +803,10 @@ Then in another:
 .venv\Scripts\python.exe scripts\smoke.py http://127.0.0.1:8099
 ```
 
-`scripts/test_wake_semantics.py` is the safe one — it runs offline, touches nothing, and
-guards the rule wake-up rules described in §3.
+`scripts/test_wake_semantics.py` and `scripts/test_access_control.py` are the safe ones —
+they run offline and touch nothing. The first guards the rule wake-up rules described in §3;
+the second guards the view/control split in §7b, checking every mutating route is shut to a
+signed-out visitor and every status read is open.
 
 **These are real controls on real devices.** A rule that blocks at 8pm but has no
 counterpart to unblock will stay blocked. Dry-run first, and check Activity after.

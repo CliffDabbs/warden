@@ -3,7 +3,11 @@
 Every endpoint here changes network state, so each one is wrapped exactly as the
 contract requires: perform the mutation, then `ctx.audit(...)` and `ctx.after_change(...)`
 so the change is logged and pushed live to every WS client. The AdGuardService stays
-pure; auditing/notifying is the caller's job (that's us). actor is always "user".
+pure; auditing/notifying is the caller's job (that's us).
+
+Reaching any of these at all means the request got past the control gate in `auth.py`,
+so `actor(request)` names the account that did it — `user:cliff` — falling back to a
+bare "user" only when no accounts are configured and Warden is wide open.
 """
 from __future__ import annotations
 
@@ -18,6 +22,7 @@ from typing import Awaitable, Callable
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
+from ..auth import actor, signed_in_user
 from ..models import AdGuardStatus, DeviceOverride, ServiceState, StateSnapshot, utcnow
 
 log = logging.getLogger("warden.actions")
@@ -73,18 +78,18 @@ def _pin_expiry(ctx) -> str:
     return four.astimezone(timezone.utc).isoformat()
 
 
-def _pin_flips(ctx, flips: list, actor: str = "user") -> None:
+def _pin_flips(ctx, flips: list, who: str = "user") -> None:
     """Record manual switch flips as holds the dynamic evaluator must not undo."""
     expires = _pin_expiry(ctx)
     for group, service, state in flips:
         ctx.db.pin_switch(group, service,
-                          getattr(state, "value", str(state)), actor, expires)
+                          getattr(state, "value", str(state)), who, expires)
 
 
 # ── shared mutation wrapper ──────────────────────────────────────────────────
-async def _mutate(ctx, action: str, target: str, detail: str,
+async def _mutate(ctx, who: str, action: str, target: str, detail: str,
                   op: Callable[[], Awaitable[None]]) -> None:
-    """Run an AdGuard mutation, then audit + push a live update.
+    """Run an AdGuard mutation, then audit + push a live update, attributed to `who`.
 
     On failure we still audit (ok=False) and refresh the snapshot before surfacing a
     502 to the caller, so the log and UI reflect reality.
@@ -92,10 +97,10 @@ async def _mutate(ctx, action: str, target: str, detail: str,
     try:
         await op()
     except Exception as e:  # let it be audited, then translate to HTTP
-        await ctx.audit("user", action, target, f"failed: {e}", ok=False)
+        await ctx.audit(who, action, target, f"failed: {e}", ok=False)
         await ctx.after_change("action")
         raise HTTPException(status_code=502, detail=str(e))
-    await ctx.audit("user", action, target, detail)
+    await ctx.audit(who, action, target, detail)
     await ctx.after_change("action")
 
 
@@ -124,18 +129,19 @@ async def list_host_services(request: Request) -> list[dict]:
 @router.post("/hosts/services/{sid}")
 async def set_host_service(sid: str, body: HostServiceBody, request: Request) -> dict:
     ctx = request.app.state.ctx
+    who = actor(request)
     svc = ctx.config.managed_service(sid)
     if svc is None:
         raise HTTPException(status_code=404, detail=f"no such managed service: {sid}")
     try:
-        res = await ctx.hosts.set_running(svc, body.running)
+        res = await ctx.hosts.set_running(svc, body.running, who)
     except Exception as e:
-        await ctx.audit("user", "host_service", sid, f"failed: {e}", ok=False)
+        await ctx.audit(who, "host_service", sid, f"failed: {e}", ok=False)
         raise HTTPException(status_code=502, detail=str(e))
     # a manual start/stop of a whole-house service is a hold like any switch flip:
     # the dynamic evaluator must not flip it back (movie night stays a movie night)
     ctx.db.pin_switch("_host", sid, "running" if body.running else "stopped",
-                      "user", _pin_expiry(ctx))
+                      who, _pin_expiry(ctx))
     await ctx.after_change("host_service")
     return res
 
@@ -201,6 +207,7 @@ async def list_quick_actions(request: Request) -> list[dict]:
 @router.post("/actions/quick/{aid}")
 async def run_quick_action(aid: str, request: Request) -> StateSnapshot:
     ctx = request.app.state.ctx
+    who = actor(request)
     action = ctx.config.quick_action(aid)
     if action is None:
         raise HTTPException(status_code=404, detail=f"no such quick action: {aid}")
@@ -226,7 +233,7 @@ async def run_quick_action(aid: str, request: Request) -> StateSnapshot:
             applied.append(f"{group}/{service}={state.value}")
             pinned.append((group, service, state))
         except Exception as e:
-            await ctx.audit("user", "quick_action", f"{aid}:{group}/{service}",
+            await ctx.audit(who, "quick_action", f"{aid}:{group}/{service}",
                             f"failed: {e}", ok=False)
 
     # host-service steps (start/stop a real service — global, so never auto-reverted)
@@ -237,13 +244,13 @@ async def run_quick_action(aid: str, request: Request) -> StateSnapshot:
         if svc is None or ctx.hosts is None:
             continue
         try:
-            await ctx.hosts.set_running(svc, step.running)
+            await ctx.hosts.set_running(svc, step.running, who)
             applied.append(f"{svc.id}={'running' if step.running else 'stopped'}")
             ctx.db.pin_switch("_host", svc.id,
                               "running" if step.running else "stopped",
-                              "user", _pin_expiry(ctx))
+                              who, _pin_expiry(ctx))
         except Exception as e:
-            await ctx.audit("user", "quick_action", f"{aid}:{svc.id}",
+            await ctx.audit(who, "quick_action", f"{aid}:{svc.id}",
                             f"failed: {e}", ok=False)
 
     detail = f"{action.label}: {', '.join(applied) if applied else 'nothing changed'}"
@@ -252,8 +259,8 @@ async def run_quick_action(aid: str, request: Request) -> StateSnapshot:
         detail += f" (reverts in {action.revert_after_minutes}m)"
     # a quick action is a manual choice: hold its switches against the evaluator
     # (its own timed revert clears the hold when it restores things)
-    _pin_flips(ctx, pinned)
-    await ctx.audit("user", "quick_action", aid, detail)
+    _pin_flips(ctx, pinned, who)
+    await ctx.audit(who, "quick_action", aid, detail)
     await ctx.after_change("quick_action")
     return await ctx.adguard.snapshot()
 
@@ -262,12 +269,13 @@ async def run_quick_action(aid: str, request: Request) -> StateSnapshot:
 @router.post("/actions/service")
 async def action_service(body: ServiceBody, request: Request) -> StateSnapshot:
     ctx = request.app.state.ctx
+    who = actor(request)
     # pin FIRST: the WS push inside _mutate carries holds, so the badge appears
     # with the flip; a failed write unpins to avoid holding a switch that never moved
-    _pin_flips(ctx, [(body.group, body.service, body.state)])
+    _pin_flips(ctx, [(body.group, body.service, body.state)], who)
     try:
         await _mutate(
-            ctx, "set_service", f"{body.group}/{body.service}",
+            ctx, who, "set_service", f"{body.group}/{body.service}",
             f"{body.state.value} · held until the next scheduled reset",
             lambda: ctx.adguard.set_service(body.group, body.service, body.state),
         )
@@ -280,12 +288,13 @@ async def action_service(body: ServiceBody, request: Request) -> StateSnapshot:
 @router.post("/actions/group")
 async def action_group(body: GroupBody, request: Request) -> StateSnapshot:
     ctx = request.app.state.ctx
+    who = actor(request)
     flips = [(body.group, svc.id, body.state)
              for svc in ctx.config.services_for_group(body.group)]
-    _pin_flips(ctx, flips)
+    _pin_flips(ctx, flips, who)
     try:
         await _mutate(
-            ctx, "set_group", body.group,
+            ctx, who, "set_group", body.group,
             f"{body.state.value} · held until the next scheduled reset",
             lambda: ctx.adguard.set_group(body.group, body.state),
         )
@@ -298,6 +307,7 @@ async def action_group(body: GroupBody, request: Request) -> StateSnapshot:
 @router.post("/actions/client")
 async def action_client(body: ClientBody, request: Request) -> StateSnapshot:
     ctx = request.app.state.ctx
+    who = actor(request)
     # A manual per-device flip is a hold like any other. Pins have no device
     # dimension, so an unblock records the DeviceOverride the group writer already
     # honours (before the write — same reasoning as routes_devices.unblock_device);
@@ -305,12 +315,12 @@ async def action_client(body: ClientBody, request: Request) -> StateSnapshot:
     if body.state is ServiceState.allowed:
         ctx.db.upsert_override(DeviceOverride(
             client=body.client, kind="unblock",
-            created_at=utcnow().isoformat(), expires_at=_pin_expiry(ctx), actor="user"))
+            created_at=utcnow().isoformat(), expires_at=_pin_expiry(ctx), actor=who))
     else:
         ctx.db.delete_override(body.client)
     try:
         await _mutate(
-            ctx, "set_client", body.client, body.state.value,
+            ctx, who, "set_client", body.client, body.state.value,
             lambda: ctx.adguard.set_client(body.client, body.state),
         )
     except Exception:
@@ -355,9 +365,11 @@ def _clean_fragment(s: str, limit: int) -> str:
 def _requester(request: Request, declared_device: str) -> str:
     """Best identification we can manage for who is making this request.
 
-    Self-declared device name first (required to disable; the browser remembers it),
-    corroborated by the socket peer address when it says anything — resolved to a
-    config client name when it matches one. Deliberately NOT X-Forwarded-For: there
+    The signed-in account comes first and outranks everything else: it is the one part
+    of this that had to be proved rather than typed. Then the self-declared device name
+    (the browser remembers it, and it is what an open, account-less Warden has to fall
+    back on), corroborated by the socket peer address when it says anything — resolved
+    to a config client name when it matches one. Deliberately NOT X-Forwarded-For: there
     is no proxy in this deployment, so that header is just a free impersonation slot
     (anyone could stamp their sibling's iPad onto their own request). The socket
     address is the one signal the requester cannot choose. Behind docker bridge
@@ -365,6 +377,9 @@ def _requester(request: Request, declared_device: str) -> str:
     """
     ctx = request.app.state.ctx
     parts: list[str] = []
+    account = signed_in_user(request)
+    if account:
+        parts.append(f"{account} (signed in)")
     dev = _clean_fragment(declared_device, 60)
     if dev:
         parts.append(dev)
@@ -387,14 +402,14 @@ def _requester(request: Request, declared_device: str) -> str:
     return ", ".join(parts)
 
 
-async def _refuse(ctx, who: str, reason: str, why: str, message: str) -> None:
+async def _refuse(ctx, by: str, who: str, reason: str, why: str, message: str) -> None:
     """Refuse a disable attempt — and leave a trace.
 
     A refusal is exactly the moment accountability matters: someone iterating
     wordings until one slips past the filter should be visible in the feed, not
     silently 422'd until they succeed with a laundered reason.
     """
-    await ctx.audit("user", "protection_refused", "network",
+    await ctx.audit(by, "protection_refused", "network",
                     f"refused ({why}) — {who} offered: \"{reason or 'nothing'}\"", ok=False)
     raise HTTPException(status_code=422, detail=message)
 
@@ -402,7 +417,8 @@ async def _refuse(ctx, who: str, reason: str, why: str, message: str) -> None:
 @router.post("/actions/protection")
 async def action_protection(body: ProtectionBody, request: Request) -> AdGuardStatus:
     ctx = request.app.state.ctx
-    who = _requester(request, body.device)
+    by = actor(request)                       # the audit's actor: user:cliff
+    who = _requester(request, body.device)    # the human-readable line in the detail
 
     if not body.enabled:
         # Disabling is the nuclear switch: every block Warden holds goes inert for
@@ -410,19 +426,22 @@ async def action_protection(body: ProtectionBody, request: Request) -> AdGuardSt
         # ("my work isn't working") — but never anonymously and never "for the kids".
         reason = _clean_fragment(body.reason, 200)
         if len(reason) < _MIN_REASON:
-            await _refuse(ctx, who, reason, "no usable reason", (
+            await _refuse(ctx, by, who, reason, "no usable reason", (
                 "Turning ALL protection off needs a real reason (a few words, e.g. "
                 "\"my work VPN isn't connecting\"). It is recorded in the activity log."))
         m = _STREAMING_EXCUSE.search(reason)
         if m:
-            await _refuse(ctx, who, reason, f"streaming excuse: '{m.group(0)}'", (
+            await _refuse(ctx, by, who, reason, f"streaming excuse: '{m.group(0)}'", (
                 f"That reads like a streaming unblock (\"{m.group(0)}\") — protection "
                 "off is the wrong tool for that. Use the Streaming buttons on the "
                 "Dashboard: they open just those services, instead of switching off "
                 "every protection for everyone in the house. If your reason is "
                 "genuinely something else, reword it without that word."))
-        if not _clean_fragment(body.device, 60):
-            await _refuse(ctx, who, reason, "anonymous", (
+        # A signed-in account already answers "who" — and answers it with something
+        # that had to be proved. Only an open, account-less Warden still has to ask for
+        # a name, because there the device name is the only identity there is.
+        if not signed_in_user(request) and not _clean_fragment(body.device, 60):
+            await _refuse(ctx, by, who, reason, "anonymous", (
                 "Say who is turning it off — give this device a name (it's remembered, "
                 "so you'll only be asked once)."))
         detail = f"DISABLED by {who} — reason: \"{reason}\""
@@ -431,7 +450,7 @@ async def action_protection(body: ProtectionBody, request: Request) -> AdGuardSt
         detail = f"enabled by {who}"
 
     await _mutate(
-        ctx, "set_protection", "network", detail,
+        ctx, by, "set_protection", "network", detail,
         lambda: ctx.adguard.set_protection(body.enabled),
     )
     return await ctx.adguard.status()
@@ -447,7 +466,7 @@ async def get_adguard_rules(request: Request) -> dict:
 async def add_adguard_rule(body: RuleBody, request: Request) -> dict:
     ctx = request.app.state.ctx
     await _mutate(
-        ctx, "add_rule", body.rule, "adguard custom rule",
+        ctx, actor(request), "add_rule", body.rule, "adguard custom rule",
         lambda: ctx.adguard.add_rule(body.rule),
     )
     return await _adguard_rules_payload(ctx)
@@ -457,7 +476,7 @@ async def add_adguard_rule(body: RuleBody, request: Request) -> dict:
 async def remove_adguard_rule(body: RuleBody, request: Request) -> dict:
     ctx = request.app.state.ctx
     await _mutate(
-        ctx, "remove_rule", body.rule, "adguard custom rule",
+        ctx, actor(request), "remove_rule", body.rule, "adguard custom rule",
         lambda: ctx.adguard.remove_rule(body.rule),
     )
     return await _adguard_rules_payload(ctx)

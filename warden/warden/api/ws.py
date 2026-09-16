@@ -1,5 +1,8 @@
 """WebSocket endpoint — pushes live state/audit/signal updates to the SPA.
 
+Read-only by construction: it never accepts a command, only publishes. That is why it
+is open to anyone who may view Warden, signed in or not.
+
 Mounted at /ws (no /api prefix). On connect we subscribe to the EventHub and send a
 priming state snapshot + current signals, then forward every published event as JSON
 until the client goes away. Producers (actions, engine, sources) call ctx.after_change /
@@ -15,10 +18,12 @@ router = APIRouter()
 @router.websocket("/ws")
 async def ws(websocket: WebSocket) -> None:
     ctx = websocket.app.state.ctx
-    # gate the socket with the same cookie the HTTP middleware checks (http
-    # middleware doesn't see websockets, so enforce it here)
+    # Gate the socket with the same cookie the HTTP middleware checks (http middleware
+    # doesn't see websockets, so enforce it here). This socket only ever PUSHES state —
+    # nothing a client sends over it changes anything — so it follows the same rule as
+    # a GET: anyone who may see the dashboard may have its live updates too.
     auth = getattr(ctx, "auth", None)
-    if auth is not None and not auth.check_cookies(websocket.cookies):
+    if auth is not None and not auth.can_view(websocket.cookies):
         await websocket.close(code=1008)          # policy violation
         return
     await websocket.accept()

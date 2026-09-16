@@ -92,6 +92,39 @@ code { font-family: var(--mono); font-size: 0.86em; }
 
 .topbar-right { display: flex; align-items: center; gap: 12px; }
 
+/* ── session: who you are, and the way in or out ─────────────────────────── */
+.authbox { display: flex; align-items: center; gap: 8px; }
+.authbox-who, .authbox-ro {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 10px; border-radius: var(--radius-pill);
+  font-size: 12px; font-weight: 600; letter-spacing: 0.01em;
+  border: 1px solid var(--border);
+}
+.authbox-who { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+.authbox-who .ico { opacity: 0.85; }
+.authbox-ro { background: var(--surface-2); color: var(--text-muted); }
+.authbox .btn { text-decoration: none; }
+
+/* The band across a read-only view. Says what you CAN do first — most of the page
+   still works — then offers the way to do more. */
+.ro-banner {
+  display: flex; align-items: center; gap: 12px;
+  margin-bottom: var(--gap); padding: 12px 14px;
+  border-radius: var(--radius); border: 1px solid var(--border);
+  background: var(--surface); box-shadow: var(--shadow-soft);
+}
+.ro-banner .ico { color: var(--accent); flex: 0 0 auto; }
+.ro-text { flex: 1; min-width: 0; font-size: 13px; color: var(--text-muted); line-height: 1.5; }
+.ro-text strong { color: var(--text); }
+.ro-banner .btn { flex: 0 0 auto; text-decoration: none; }
+
+/* Controls a viewer cannot use. `applyReadOnly()` sets `disabled` on each of them —
+   the real enforcement is the server's 401; this is what it looks like. */
+.is-readonly button[disabled]:not(.btn),
+.is-readonly input[disabled], .is-readonly select[disabled],
+.is-readonly textarea[disabled] { opacity: 0.55; cursor: not-allowed; }
+.is-readonly .switch { cursor: not-allowed; }
+
 /* AdGuard status pill */
 .status-pill {
   display: inline-flex;
@@ -273,6 +306,12 @@ code { font-family: var(--mono); font-size: 0.86em; }
   background: var(--surface); border: 1px solid var(--border-soft);
 }
 .target-due.is-met { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+/* an island today scored too low or finished too fast to count as genuine work */
+.target-flag {
+  font-size: 11.5px; font-weight: 600; color: var(--warn);
+  padding: 3px 9px; border-radius: 999px;
+  background: var(--warn-soft); border: 1px solid transparent;
+}
 
 /* ── "this source is serving sample data" warning ─────────────────────────── */
 .source-warn {

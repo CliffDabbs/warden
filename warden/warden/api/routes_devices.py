@@ -5,7 +5,8 @@ knows about (managed or not) and lets one be unblocked for a fixed window, or un
 cancelled. While an override stands, AdGuardService._apply skips that device, so a
 scheduled rule firing at 19:00 can't quietly undo a parent's manual unblock.
 
-Same contract as routes_actions: mutate, then audit + push, with actor "user".
+Same contract as routes_actions: mutate, then audit + push, attributed to the
+account that got past the control gate.
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
+from ..auth import actor
 from ..models import DeviceOverride, ServiceState, utcnow
 
 router = APIRouter()
@@ -45,6 +47,7 @@ async def list_devices(request: Request) -> dict:
 @router.post("/devices/unblock")
 async def unblock_device(body: UnblockBody, request: Request) -> dict:
     ctx = request.app.state.ctx
+    who = actor(request)
     if body.duration not in DURATIONS:
         raise HTTPException(400, f"unknown duration: {body.duration!r}")
 
@@ -57,17 +60,17 @@ async def unblock_device(body: UnblockBody, request: Request) -> dict:
     # two can't re-block the device a moment after we cleared it.
     ctx.db.upsert_override(DeviceOverride(
         client=body.client, kind="unblock",
-        created_at=now.isoformat(), expires_at=expires, actor="user",
+        created_at=now.isoformat(), expires_at=expires, actor=who,
     ))
     try:
         await ctx.adguard.set_device_services(body.client, ServiceState.allowed)
     except Exception as e:
         ctx.db.delete_override(body.client)          # don't leave a phantom exemption
-        await ctx.audit("user", "device.unblock", body.client, f"failed: {e}", ok=False)
+        await ctx.audit(who, "device.unblock", body.client, f"failed: {e}", ok=False)
         await ctx.after_change("device.unblock")
         raise HTTPException(502, str(e))
 
-    await ctx.audit("user", "device.unblock", body.client, f"unblocked for {label}")
+    await ctx.audit(who, "device.unblock", body.client, f"unblocked for {label}")
     await ctx.after_change("device.unblock")
     return {"ok": True, "client": body.client, "expires_at": expires}
 
@@ -76,15 +79,16 @@ async def unblock_device(body: UnblockBody, request: Request) -> dict:
 async def cancel_override(body: UnblockBody, request: Request) -> dict:
     """Cancel an override early and put the device's blocks straight back."""
     ctx = request.app.state.ctx
+    who = actor(request)
     if ctx.db.get_override(body.client) is None:
         raise HTTPException(404, f"no override for {body.client!r}")
     ctx.db.delete_override(body.client)
     try:
         await ctx.adguard.set_device_services(body.client, ServiceState.blocked)
     except Exception as e:
-        await ctx.audit("user", "device.reblock", body.client, f"failed: {e}", ok=False)
+        await ctx.audit(who, "device.reblock", body.client, f"failed: {e}", ok=False)
         await ctx.after_change("device.reblock")
         raise HTTPException(502, str(e))
-    await ctx.audit("user", "device.reblock", body.client, "override cancelled — re-blocked")
+    await ctx.audit(who, "device.reblock", body.client, "override cancelled — re-blocked")
     await ctx.after_change("device.reblock")
     return {"ok": True, "client": body.client}

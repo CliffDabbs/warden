@@ -1,7 +1,7 @@
 {
   "id": "atom",
   "display_name": "Atom Learning",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "auth_type": "google_sso_session",
   "capabilities": ["islands", "learning-resources", "subjects",
                    "learning-journey-targets"],
@@ -10,6 +10,8 @@
     "atom.<subject>.daily_complete",
     "atom.<subject>.islands_completed_today",
     "atom.<subject>.islands_due_today",
-    "atom.<subject>.assignments_outstanding"
+    "atom.<subject>.assignments_outstanding",
+    "atom.<subject>.accuracy_today",
+    "atom.<subject>.rushed_today"
   ]
 }

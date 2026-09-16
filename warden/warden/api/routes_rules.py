@@ -13,6 +13,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
+from ..auth import actor
 from ..rules.schema import CompiledRule, Rule
 
 router = APIRouter()
@@ -119,7 +120,7 @@ async def recompile_rule(rid: str, request: Request) -> Rule:
     ctx.db.upsert_rule(rule)
     await ctx.engine.reload_rules()
     warnings = list((rule.compiled.warnings if rule.compiled else []) or [])
-    await ctx.audit("user", "recompile_rule", rid,
+    await ctx.audit(actor(request), "recompile_rule", rid,
                     rule.compile_error or (rule.compiled.summary if rule.compiled else ""),
                     ok=not rule.compile_error and not warnings)
     return rule
