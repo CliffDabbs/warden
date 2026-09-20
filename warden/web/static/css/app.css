@@ -819,3 +819,144 @@ textarea::placeholder, input::placeholder { color: var(--text-faint); }
   border-color: transparent; white-space: nowrap;
 }
 .svc-state.mixed { color: #ffb74d; cursor: help; }
+
+/* ── Numbers: handwriting practice ──────────────────────────────────────────
+   Everything here is bigger than the rest of Warden on purpose. This is the one
+   page a seven-year-old drives, on a laptop trackpad, so the prompt is set large
+   enough to read across a kitchen table and the buttons are sized for a child
+   aiming with a mouse rather than an adult who knows where to click. */
+
+.btn-lg { padding: 12px 26px; font-size: 16px; font-weight: 650; border-radius: 12px; }
+
+.pad-card { margin-top: 4px; padding: 26px 22px 22px; }
+
+.pad-prompt { text-align: center; margin-bottom: 22px; }
+.pad-ask {
+  font-size: 13px; letter-spacing: .09em; text-transform: uppercase;
+  color: var(--text-faint); margin-bottom: 10px;
+}
+.pad-words {
+  font-size: clamp(22px, 4.4vw, 38px); font-weight: 680; line-height: 1.25;
+  color: var(--text); text-wrap: balance;
+}
+
+.pad-row {
+  display: flex; gap: 12px; justify-content: center; flex-wrap: nowrap;
+  margin: 0 auto 20px;
+}
+
+.pad-box { position: relative; }
+.pad-canvas {
+  display: block; background: var(--surface-2);
+  border: 2px solid var(--border); border-radius: var(--radius-sm);
+  cursor: crosshair; touch-action: none;       /* let a stylus draw, not scroll */
+}
+.pad-box.is-ok  .pad-canvas { border-color: var(--ok);     background: var(--ok-soft); }
+.pad-box.is-bad .pad-canvas { border-color: var(--danger); background: var(--danger-soft); }
+
+/* The per-box rub-out. Deliberately quiet: it sits under the box rather than over
+   the drawing, so an eight-year-old aiming for the bottom of a 7 cannot wipe it. */
+.pad-rub {
+  position: absolute; left: 50%; transform: translateX(-50%); bottom: -26px;
+  border: 0; background: transparent; color: var(--text-faint);
+  font-size: 14px; cursor: pointer; padding: 3px 9px; border-radius: var(--radius-pill);
+}
+.pad-rub:hover { color: var(--text-muted); background: var(--surface-hi); }
+
+.pad-mark {
+  position: absolute; left: 50%; transform: translateX(-50%); bottom: -30px;
+  font-size: 20px; font-weight: 800; line-height: 1;
+}
+.pad-box.is-ok  .pad-mark { color: var(--ok); }
+.pad-box.is-bad .pad-mark { color: var(--danger); }
+
+.pad-actions {
+  display: flex; gap: 12px; justify-content: center; align-items: center;
+  margin-top: 30px; flex-wrap: wrap;
+}
+
+/* ── what came back ───────────────────────────────────────────────────────── */
+.pad-verdict { margin-top: 26px; }
+.pad-headline {
+  text-align: center; font-size: clamp(19px, 3vw, 26px); font-weight: 700;
+}
+.pad-verdict.is-ok  .pad-headline { color: var(--ok); }
+.pad-verdict.is-bad .pad-headline { color: var(--warn); }
+
+.pad-fix {
+  display: flex; gap: 18px; align-items: center; justify-content: center;
+  margin: 20px auto 0; max-width: 520px; padding: 16px 18px;
+  background: var(--surface-2); border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+}
+.pad-guide {
+  display: block; flex: none;
+  background: var(--bg-elev); border-radius: var(--radius-sm);
+}
+.pad-fix-text { min-width: 0; }
+.pad-fix-why { font-size: 16px; font-weight: 600; line-height: 1.45; color: var(--text); }
+.pad-fix-hint { margin-top: 6px; font-size: 13px; color: var(--text-muted); }
+
+/* ── today's score ────────────────────────────────────────────────────────── */
+.pad-score { display: flex; align-items: baseline; gap: 7px; }
+.pad-score-num { font-size: 26px; font-weight: 750; color: var(--ok); line-height: 1; }
+.pad-score-lbl { font-size: 13px; color: var(--text-muted); }
+.pad-score-sep { color: var(--text-faint); }
+.pad-streak {
+  margin-left: 4px; padding: 3px 10px; border-radius: var(--radius-pill);
+  background: var(--accent-soft); color: var(--accent-hi);
+  font-size: 12px; font-weight: 650;
+}
+
+.pad-note {
+  margin: 14px auto 0; max-width: 620px; text-align: center;
+  font-size: 12.5px; color: var(--text-faint); line-height: 1.55;
+}
+
+@media (max-width: 560px) {
+  .pad-card { padding: 20px 12px 16px; }
+  .pad-row { gap: 8px; }
+  .pad-fix { flex-direction: column; text-align: center; gap: 12px; }
+}
+
+/* The working behind a verdict. Quiet by default — Luke never needs it, and the one
+   time it mattered nobody could see what the two judges had each said. */
+.pad-audit { margin: 22px auto 0; max-width: 700px; }
+.pad-audit > summary {
+  cursor: pointer; font-size: 12px; color: var(--text-faint);
+  text-align: center; list-style: none; padding: 6px;
+}
+.pad-audit > summary:hover { color: var(--text-muted); }
+.pad-audit-table {
+  width: 100%; margin-top: 10px; border-collapse: collapse;
+  font-family: var(--mono); font-size: 11.5px;
+}
+.pad-audit-table th {
+  text-align: left; padding: 5px 8px; color: var(--text-faint);
+  font-weight: 500; border-bottom: 1px solid var(--border-soft);
+}
+.pad-audit-table td {
+  padding: 5px 8px; color: var(--text-muted);
+  border-bottom: 1px solid var(--border-soft);
+}
+.pad-audit-table td.is-ok  { color: var(--ok); }
+.pad-audit-table td.is-bad { color: var(--danger); }
+/* the two judges disagreeing — never hidden, never auto-resolved */
+.pad-audit-split { background: var(--warn-soft); }
+.pad-audit-note {
+  margin-top: 10px; font-size: 11.5px; line-height: 1.6; color: var(--text-faint);
+}
+
+/* "You've got one wrong" — the count and nothing else, on the numbers where Warden
+   holds the answer back. Amber rather than red: he has not got it wrong yet, he has
+   got it wrong ONCE and is about to fix it. */
+.pad-nudge {
+  margin-top: 24px; text-align: center;
+  padding: 18px 20px; border-radius: var(--radius);
+  background: var(--warn-soft); border: 1px solid rgba(245, 180, 69, 0.28);
+}
+.pad-nudge-head {
+  font-size: clamp(19px, 3vw, 26px); font-weight: 700; color: var(--warn);
+}
+.pad-nudge-sub { margin-top: 6px; font-size: 15px; color: var(--text); }
+.pad-nudge-hint { margin-top: 8px; font-size: 12.5px; color: var(--text-muted); }

@@ -118,7 +118,39 @@ CREATE TABLE IF NOT EXISTS overrides (
     expires_at TEXT,            -- NULL = no expiry ("forever", until cancelled)
     actor TEXT DEFAULT 'user'
 );
+CREATE TABLE IF NOT EXISTS practice_attempts (
+    -- One written number, with what was made of every digit in it. `day` is the
+    -- LOCAL date, stored rather than derived: "how many did he get right today"
+    -- is asked of this table constantly, and a UTC timestamp makes that question
+    -- a timezone conversion per row instead of an index lookup.
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    day TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    words TEXT NOT NULL,
+    passed INTEGER NOT NULL,
+    digits TEXT NOT NULL,       -- JSON: one DigitVerdict per box
+    strokes TEXT,               -- JSON: what was actually drawn (trimmed, see below)
+    ms INTEGER,
+    judged_by TEXT,
+    -- One row per CHECK, not per number: a nudged number is checked, found wanting,
+    -- corrected and checked again, and both goes are worth keeping. `task_id` is what
+    -- ties them into one number, so the day's tallies group by it rather than counting
+    -- rows — otherwise a number he fixed would read as two numbers tried.
+    task_id TEXT,
+    try_no INTEGER NOT NULL DEFAULT 1,
+    held_back INTEGER NOT NULL DEFAULT 0   -- he was told the count, not which ones
+);
+CREATE INDEX IF NOT EXISTS ix_practice_day ON practice_attempts(subject, day);
+CREATE INDEX IF NOT EXISTS ix_practice_at ON practice_attempts(subject, id DESC);
 """
+
+# Attempts are cheap rows but the strokes behind them are not, and their value decays
+# fast: the last few hundred are worth keeping to look at how a 7 is coming along, the
+# ones from March are not. Counts are what the tallies and the signals read, so the
+# rows themselves stay and only the drawings are dropped.
+PRACTICE_KEEP_STROKES = 400
 
 
 class DB:
@@ -144,6 +176,9 @@ class DB:
         wanted = {
             "rules": [("next_check_at", "TEXT"), ("next_check_reason", "TEXT")],
             "audit": [("ref", "TEXT")],
+            "practice_attempts": [("task_id", "TEXT"),
+                                  ("try_no", "INTEGER NOT NULL DEFAULT 1"),
+                                  ("held_back", "INTEGER NOT NULL DEFAULT 0")],
         }
         for table, cols in wanted.items():
             try:
@@ -517,3 +552,103 @@ class DB:
             cur = self._conn.execute("DELETE FROM kv WHERE k=?", (k,))
             self._conn.commit()
             return cur.rowcount > 0
+
+    # ── handwriting practice ─────────────────────────────────────────────────
+    def add_practice_attempt(self, *, day: str, subject: str, number: int, words: str,
+                             passed: bool, digits: list[dict], strokes: list,
+                             ms: int = 0, judged_by: str = "shape",
+                             task_id: str = "", try_no: int = 1,
+                             held_back: bool = False) -> int:
+        """Record one CHECK of a written number, then age out the oldest drawings."""
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO practice_attempts "
+                "(at,day,subject,number,words,passed,digits,strokes,ms,judged_by,"
+                "task_id,try_no,held_back) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (utcnow().isoformat(), day, subject, number, words, int(passed),
+                 json.dumps(digits), json.dumps(strokes), ms, judged_by,
+                 task_id or None, try_no, int(held_back)))
+            self._conn.execute(
+                "UPDATE practice_attempts SET strokes=NULL WHERE strokes IS NOT NULL "
+                "AND id <= (SELECT MAX(id) FROM practice_attempts) - ?",
+                (PRACTICE_KEEP_STROKES,))
+            self._conn.commit()
+            return cur.lastrowid
+
+    def practice_day(self, subject: str, day: str) -> dict:
+        """Today at a glance, plus the per-digit breakdown that says what to work on.
+
+        Counts **numbers, not checks**. A nudged number he corrected is one number
+        tried and one number right, not two of each — which is the honest reading and
+        also the one a rule about screen time should be looking at. `first_time` keeps
+        the stricter count alongside it: numbers that were right on the first go, with
+        no nudge and no correction.
+
+        The per-digit tallies count digits across every check, because "he wrote a 7
+        back to front today" stays true after he fixes it — that is the thing a parent
+        wants to see, and it is invisible at the whole-number level.
+        """
+        rows = self._conn.execute(
+            "SELECT COALESCE(task_id, 'row-' || id) AS tid, try_no, passed, digits "
+            "FROM practice_attempts WHERE subject=? AND day=? ORDER BY id",
+            (subject, day)).fetchall()
+
+        per: dict[str, dict[str, int]] = {}
+        reversals = 0
+        numbers: dict[str, dict] = {}          # insertion order = the order he did them
+        for r in rows:
+            n = numbers.setdefault(r["tid"], {"right": False, "first_time": False,
+                                              "checks": 0})
+            n["checks"] += 1
+            if r["passed"]:
+                n["right"] = True
+                if r["try_no"] <= 1:
+                    n["first_time"] = True
+            for d in json.loads(r["digits"] or "[]"):
+                slot = per.setdefault(str(d.get("expect")),
+                                      {"right": 0, "backwards": 0, "other": 0})
+                v = d.get("verdict")
+                if v == "pass":
+                    slot["right"] += 1
+                elif v == "backwards":
+                    slot["backwards"] += 1
+                    reversals += 1
+                else:
+                    slot["other"] += 1
+
+        streak = best = 0
+        for n in numbers.values():
+            streak = streak + 1 if n["right"] else 0
+            best = max(best, streak)
+        return {
+            "day": day, "subject": subject,
+            "tried": len(numbers),
+            "right": sum(1 for n in numbers.values() if n["right"]),
+            "first_time": sum(1 for n in numbers.values() if n["first_time"]),
+            "corrected": sum(1 for n in numbers.values()
+                             if n["right"] and not n["first_time"]),
+            "reversals": reversals,
+            "checks": len(rows),
+            "streak": streak, "best_streak": best,
+            "digits": per,
+        }
+
+    def practice_recent(self, subject: str, limit: int = 20) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT id,at,day,number,words,passed,digits,ms,judged_by "
+            "FROM practice_attempts WHERE subject=? ORDER BY id DESC LIMIT ?",
+            (subject, limit)).fetchall()
+        return [{"id": r["id"], "at": r["at"], "day": r["day"], "number": r["number"],
+                 "words": r["words"], "passed": bool(r["passed"]),
+                 "digits": json.loads(r["digits"] or "[]"),
+                 "ms": r["ms"], "judged_by": r["judged_by"]} for r in rows]
+
+    def practice_history(self, subject: str, days: int = 14) -> list[dict]:
+        """One row per day — the shape of how it is going, for the page's little chart."""
+        rows = self._conn.execute(
+            "SELECT day, COUNT(*) AS tried, SUM(passed) AS right_ "
+            "FROM practice_attempts WHERE subject=? GROUP BY day ORDER BY day DESC "
+            "LIMIT ?", (subject, days)).fetchall()
+        return [{"day": r["day"], "tried": r["tried"], "right": r["right_"] or 0}
+                for r in reversed(rows)]

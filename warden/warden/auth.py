@@ -55,6 +55,15 @@ _PUBLIC_EXACT = {"/login", "/logout", "/healthz", "/favicon.ico"}
 _PUBLIC_PREFIX = ("/static/",)
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
+# Writes a signed-out visitor may still make, honoured ONLY where public viewing is
+# already on. The handwriting page is used by a child who has no Warden account and
+# never will have one, and refusing to record his own practice would make the page
+# useless to the only person it is for. It is a narrow exception and stays narrow:
+# the request writes a row to his practice log and moves his own day tally, and it
+# cannot assert a result — the server judges the strokes (see routes_practice), so
+# the most a forged request can do is add a failed attempt.
+_PUBLIC_WRITE = {"/api/practice/attempt"}
+
 # Usernames go into a cookie value verbatim, so keep them to characters that survive
 # the trip. Anything else is a configuration mistake, and is dropped with a warning
 # rather than silently producing an account nobody can sign in to.
@@ -266,7 +275,7 @@ def make_auth_middleware(auth: Auth):
         # ── nobody is signed in ──────────────────────────────────────────────
         if not auth.public_view:
             return _deny(path, method, "sign in to use Warden")
-        if method not in _SAFE_METHODS:
+        if method not in _SAFE_METHODS and path not in _PUBLIC_WRITE:
             return _deny(path, method,
                          "read-only — sign in to change anything in Warden")
         if _admin_read(path):

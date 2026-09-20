@@ -186,6 +186,79 @@ Built entirely from data the Weduc/ParentPay adapters already collected; this ne
 | GET | `/api/reminders` | The whole Reminders page. Never waits on the model: with no cached reading for the messages in hand it returns at once with `llm.pending`, runs the reading in the background, and a `reminders` WS event says when it landed. | — | `{generated_at, today, tz, subject, school, days, forms, payments, alerts, clubs, actions, newsletter, data, llm, unverified}` | **503** when `ctx.reminders` is None (unreachable in practice — `build_app` always sets it) |
 | POST | `/api/reminders/refresh` | Same payload, but re-reads the messages instead of reusing the cached reading. This one **does** wait — it is a button press with its own "Re-reading…" state, so the answer is what was asked for. | — | Same shape | **503**, same condition |
 
+### Number practice — `api/routes_practice.py`
+
+The Numbers page: handwriting practice for a child who reverses 2, 3, 5 and 7. Judged by
+`warden/practice.py` — a chamfer match against every digit's glyph *and its mirror*, with
+Claude vision consulted only about digits the matcher was going to fail.
+
+Two things here differ from the rest of the API, both deliberate:
+
+* **The answer never reaches the browser.** `/next` returns the number in words and a box
+  count; the digits stay on the server against the task id, and the verdict is computed
+  from the submitted strokes. The day's tally is meant to gate screen time, so it must be
+  movable only by writing the number.
+* **`POST /practice/attempt` is open without an account** — the only such write in Warden
+  (`_PUBLIC_WRITE` in `auth.py`, honoured only when public viewing is on). The child has
+  no login. Safe because of the point above: a forged request logs a failed attempt.
+
+`Box{strokes: [[[x, y], …]], png: str}` — stroke points in the box's own pixel
+coordinates (normalised server-side, so the browser's size is irrelevant); `png` is a
+`data:image/png;base64,…` thumbnail, read only when Claude is consulted.
+
+| Method | Path | Does | Body | Response | Non-200 |
+|---|---|---|---|---|---|
+| GET | `/api/practice/next` | Issue a number to write: 3-5 digits (100-99999), with the target digits 2/3/5/7 scaled to the length, not one of the last dozen served. The task is held in memory for 6h. | `?subject=` (defaults to the first configured subject) | `{task_id, words, boxes, subject}` | **503** when `ctx.practice` is None |
+| POST | `/api/practice/attempt` | Judge one **check** of a written number, record it, and republish the day's signals. A held-back number stays open for a second check; any other outcome closes it. | `{task_id, boxes: [Box], ms}` | `mode: "marked"` → `{passed, mode, try, number, words, digits: [DigitVerdict], guides, judged_by, second_opinion, stats}`; `mode: "nudge"` → `{passed: false, mode, try, wrong_count, words, digits: [], guides: {}, judged_by, stats}` | **409** task unknown or expired · **400** more than 8 boxes |
+| GET | `/api/practice/stats` | Today's tally, the last 12 attempts, 14 days of totals, and whether the second opinion is available. | `?subject=` | `{today, recent, history, second_opinion}` | **503**, same condition |
+| GET | `/api/practice/glyphs` | The taught form of every digit as stroke paths in a unit box — the same points the matcher judges against, so the animated guide cannot drift from what the page will accept. | — | `{glyphs: {"0": [[[x, y], …]], …}}` | — |
+
+`DigitVerdict` keeps **both judges' readings side by side and overwrites neither**:
+
+```
+{expect, verdict, read, mirrored, why,
+ shape:  {facing, own_score, mirror_score, facing_margin, nearest},
+ claude: {digit, mirrored, unclear} | null,
+ claude_note, decided_by}
+```
+
+`verdict` is one of `pass` · `backwards` · `wrong_digit` · `unreadable` · `blank`.
+`shape.facing` is `upright` · `mirrored` · `tied`, decided from `own_score` (distance to
+the upright expected glyph) against `mirror_score` (distance to its mirror) — the smaller
+wins, by at least `MIRROR_MARGIN`. `shape.nearest` is the open-set ranking; it is
+**recorded and never acted on**, because ranking a drawing against all twenty templates
+scored 3/6 on real handwriting while the facing comparison scored 6/6.
+
+**Claude cannot change `shape.facing`.** It is asked which digit it sees; a digit other
+than the expected one makes the verdict `wrong_digit`, and its `mirrored` reading is kept
+as a note only. Before that split it held a veto and read a mirrored 7 as upright, and the
+page told a child his backwards 7 was fine — which nothing in the record showed, because
+the record then held only the final answer.
+
+`why` is the coaching line, written deterministically by Warden rather than the model so
+the wording never wanders. `guides` carries the stroke path for each digit that went
+wrong. Each attempt also writes a `practice.attempt` line to the audit log naming what
+each judge said.
+
+### Held-back numbers
+
+About one number in three (`NUDGE_CHANCE`) is issued as a **nudge**: when it comes back
+wrong, the reply carries `wrong_count` and nothing else — no `number`, no `digits`, no
+`guides`. The digits are judged and stored in full regardless; only the *reply* is
+reduced, so there is nothing in the browser to read ahead. `should_hold_back(nudge, tries,
+wrong)` is the whole rule: the flag is fixed at issue time, only the first check can be
+held, the count must be non-zero and at most `NUDGE_MAX_WRONG` (2). The second check
+always reveals, so a client that simply re-POSTs unchanged gets the answer.
+
+Because a number can be checked more than once, a row in `practice_attempts` is a
+**check**, not a number — see `task_id` / `try_no` / `held_back` there, and `practice_day`,
+which groups by `task_id` so a corrected number counts once.
+
+Signals published after every check, and again at local midnight so a new day reads 0:
+`practice.<subject>.numbers_right_today` (corrections included),
+`.numbers_first_time_today` (clean first goes only), `.numbers_tried_today`,
+`.reversals_today`.
+
 ### AdGuard custom rules — `api/routes_actions.py`
 
 `RuleBody{rule: str}` — AdGuard filtering syntax. All three share `_adguard_rules_payload`.
@@ -1954,7 +2027,7 @@ Every `os.getenv` / `os.environ` read under `warden/`. Eighteen of them land in 
 | `WARDEN_LLM_MODEL` | `llm_model` | `claude-haiku-4-5-20251001` | same | |
 | `WARDEN_EVAL_MODEL` | `eval_model` | `""` (= use `llm_model`) | `claude-sonnet-5` | **Differs** — the shipped example points the dynamic evaluator at a stronger model |
 | `WARDEN_HOST` | `host` | `0.0.0.0` | `0.0.0.0` | Also set in the Dockerfile |
-| `WARDEN_PORT` | `port` | `8080` | `8080` | Parsed with `int()` — a non-numeric value raises at startup |
+| `WARDEN_PORT` | `port` | `8080` | `8080` | Parsed with `int()` — a non-numeric value raises at startup. The port Warden *listens* on; `docker-compose.yml` publishes it as `80:${WARDEN_PORT}`, so a container install answers on port 80 while the process inside stays unprivileged |
 | `WARDEN_DB` | `db_path` | `warden.db` | `warden.db` | Relative to the process CWD. Dockerfile sets `/app/data/warden.db`; see below |
 | `WARDEN_TZ` | `tz` | `Europe/London` | `Europe/London` | Timezone for both schedulers |
 | `WARDEN_EVAL_INTERVAL_MIN` | `eval_interval_min` | `10` | `60` | **Differs** — safety-net tick; dynamic rules normally schedule their own next check |
@@ -2073,6 +2146,27 @@ whole primary key, so it must be unique across sources, not just within one.
 
 **`overrides`** — a standing per-device exemption: `client` TEXT PK, `kind` NOT NULL default
 `'unblock'`, `created_at`, `expires_at` (NULL = forever), `actor` default `'user'`.
+
+**`practice_attempts`** — one **check** of a written number from the Numbers page: `id`,
+`at`, `day` NOT NULL, `subject` NOT NULL, `number`, `words`, `passed`, `digits` (JSON, one
+`DigitVerdict` per box), `strokes` (JSON, what was drawn), `ms`, `judged_by`, `task_id`,
+`try_no` NOT NULL default 1, `held_back` NOT NULL default 0; indexes `ix_practice_day` on
+`(subject, day)` and `ix_practice_at` on `(subject, id DESC)`.
+
+A row is a check rather than a number because a held-back number is checked, corrected and
+checked again, and both goes are worth keeping. `task_id` is what ties them together, so
+`practice_day` groups by it — counting rows would report a number he fixed as two numbers
+tried. `try_no` is what separates `right` from `first_time`; `held_back` records that he
+was told the count rather than shown which.
+
+`day` is the **local** date, stored rather than derived from `at`: "how many did he get
+right today" is asked on every attempt and on every signal republish, and a UTC timestamp
+would make that a timezone conversion per row instead of an index lookup.
+
+`strokes` is nulled on rows older than the last `PRACTICE_KEEP_STROKES` (400) attempts.
+The rows themselves stay — the tallies and the signals read counts, and only the drawings
+age out, because a drawing's value is in looking at how this week's 7s are coming along,
+not in keeping March's.
 
 ### The kv store
 

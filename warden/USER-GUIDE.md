@@ -19,7 +19,9 @@ cd <your warden checkout>\warden
 .venv\Scripts\python.exe -m warden
 ```
 
-Then open **<http://localhost:8080>**.
+Then open **<http://localhost:8080>**. Run from the venv like this, Warden serves on
+`WARDEN_PORT` (8080) itself; it is the **container** that publishes it on port 80, so a
+Docker install is just **<http://localhost/>** — see below.
 
 To run it detached (and keep a log):
 
@@ -48,8 +50,28 @@ docker compose logs -f warden    # watch
 docker compose down              # stop
 ```
 
-**Health check:** `curl http://localhost:8080/healthz` → `{"ok":true,"adguard_mode":"live"}`.
-If `adguard_mode` says `fake`, see §7.
+Then open **<http://localhost/>** — the container publishes on **port 80**, so there is no
+port for anyone to remember, which is the point on a page a child opens. Inside the
+container Warden still listens on `WARDEN_PORT`; compose maps `80:${WARDEN_PORT}`, so the
+two cannot drift apart if you change it.
+
+Two things to know about port 80:
+
+* **Something else may already have it.** If `docker compose up` fails with *address
+  already in use*, another service on that host is serving HTTP. AdGuard Home's own admin
+  UI defaults to port 80 — fine here, because it runs on a different machine, but not if
+  you ever put them on the same box. Change the published side back in
+  `docker-compose.yml` (`"8080:${WARDEN_PORT:-8080}"`) if you need to.
+* **Host networking ignores it.** If you uncomment `network_mode: host`, the `ports:`
+  mapping does nothing and Warden is reachable on `WARDEN_PORT` instead — set that to 80
+  if you want it there.
+
+**Health check:** `curl http://localhost/healthz` → `{"ok":true,"adguard_mode":"live"}`
+(or `http://localhost:8080/healthz` when running from the venv). If `adguard_mode` says
+`fake`, see §7.
+
+> The `curl` examples further down this guide are written against the venv port
+> (`localhost:8080`). On a container install, drop the `:8080`.
 
 ---
 
@@ -59,6 +81,7 @@ If `adguard_mode` says `fake`, see §7.
 | --- | --- |
 | **Dashboard** | The switches. Toggle a service (YouTube, Netflix…) per group, or a whole group at once. Changes hit AdGuard immediately. Above them, **Whole-house services** — see §7. |
 | **Reminders** | The school day: is there school tomorrow, what does Luke need to take, what's he having for lunch, is he booked into clubs, which forms are outstanding. See §2a. |
+| **Numbers** | Handwriting practice for Luke: a number read out in words, drawn digit by digit with the mouse, checked for digits written back to front. See §2b. |
 | **Devices** | Every device AdGuard knows about. Unblock one for 2h/4h/24h/forever without touching its group. |
 | **Rules** | Write, preview, enable/disable and delete rules. Shows each rule's compiled form and, for dynamic rules, the reason behind its last decision. |
 | **Sources** | Atom, Weduc and ParentPay: last run, next run, health. **Run live** fetches for real; **Fixtures** runs the offline sample. The **Signals** panel at the bottom shows every signal's live value and lets you push one by hand. |
@@ -167,6 +190,101 @@ needs the API key specifically**, because it sends page images and the CLI path 
 What it deliberately will **not** do is guess. A reminder is shown only if it quotes a
 message that really exists, lands on a date that has not passed, and is not addressed to a
 different class. Anything else is dropped rather than shown as a maybe.
+
+---
+
+## 2b. Numbers — handwriting practice
+
+The one page meant for Luke rather than for you. It shows a number **in words** —
+*"three thousand, five hundred and seventy-two"* — and he writes it into the boxes with
+the mouse, one digit per box. Numbers run from **100 to 99999** — three, four or five
+digits — and most of what he writes is **2, 3, 5 or 7**, the ones he reverses.
+
+**Check it** marks each box. A digit that came out back to front is shown in red with the
+correct form animating beside it — *"Your 3 is back to front — start at the top left and
+curl both bumps out to the right"* — and then it moves on to a new number.
+
+### Sometimes it won't tell him which one
+
+Roughly **one number in three** is held back. Instead of marking the boxes, Warden says
+only **"You've got one wrong"**, leaves everything he drew on screen, and lets him find it
+himself. He rubs out the box he thinks is wrong, writes it again, and presses *Check it
+again*.
+
+Finding his own mistake is a different skill from being shown one, and it is the skill he
+needs when nobody is checking. Which numbers work this way is decided when the number is
+**issued**, not when it is marked, so it cannot change under him halfway through.
+
+Three things stop it becoming a trap:
+
+* **The second check always tells him.** One go at finding it, then it marks the boxes and
+  shows the stroke guide like any other miss. Pressing *Check it again* without changing
+  anything is itself the way out, so he can never be stuck.
+* **Three or more wrong is always marked.** Hunting for three errors across five boxes is
+  a guessing game, not self-correction. Below that it nudges; at or above it, it teaches.
+* **Nothing is leaked to the page.** On a held-back number the server sends only the
+  count — not the verdicts, not the stroke guides, and not the number itself, which he has
+  only ever heard as words. There is nothing in the browser to peek at.
+
+A number he goes back and fixes **counts as right** — he did the work — and he gets a
+different line for it: *"You found it!"* rather than *"Yes!"*. The score strip shows both:
+`4 right today · 6 tried · 1 first time`.
+
+**He does not need to sign in.** This is the only page a signed-out visitor can still use
+and the only write Warden accepts without an account. Nothing it records can move a
+switch by itself.
+
+### Wiring it to screen time
+
+Each attempt is recorded, and the day's totals are published as signals you can write
+rules against:
+
+| Signal | |
+| --- | --- |
+| `practice.luke.numbers_right_today` | Numbers written correctly today, **including ones he spotted and fixed himself** |
+| `practice.luke.numbers_first_time_today` | Numbers right on the first go, no correction — the stricter count |
+| `practice.luke.numbers_tried_today` | Numbers attempted, right or wrong |
+| `practice.luke.reversals_today` | Digits written back to front today (still counted after he fixes them) |
+
+So the rule you will eventually want is just English, in the Rules tab:
+
+> "Block YouTube and Netflix for the kids until Luke has written ten numbers correctly
+> today."
+
+…or, if you want to make him earn it clean:
+
+> "…until Luke has written ten numbers right first time today."
+
+These count **numbers, not checks**: a number he got wrong and then corrected is one
+number tried and one number right, not two of each. They reset at local midnight. Nothing
+is wired to screen time until you write the rule — the page only keeps score.
+
+### Why it said that — the audit
+
+Under every verdict there is a **How that was judged** expander. It shows, per digit: the
+verdict, which way Warden thinks it faces, the two distances that decision came from
+(`own` = to the upright digit, `mirror` = to its mirror image — smaller wins), what
+Claude read the digit as, and which judge decided. Every attempt also puts a line in the
+**Activity** tab.
+
+Where the two judges disagree the row is highlighted. That is never silently resolved,
+because it is the thing worth knowing: the first real session had Claude quietly
+overruling the shape judge on a backwards 7, and it was invisible until the strokes were
+scored again by hand.
+
+**Which way round a digit faces is decided offline and deterministically** — the same
+drawing always gets the same answer, every time, regardless of the model. Claude is only
+asked *which digit it is*, and it cannot overturn the facing. With no `ANTHROPIC_API_KEY`
+the page still checks reversals exactly as well; what it loses is the check that the digit
+is the right one at all, and it says so underneath.
+
+### If a correct digit gets marked wrong
+
+Tell it to me with the number, and the audit expander says why. The scores are the thing
+to look at: a `backwards` verdict means the mirror distance beat the upright one by more
+than the margin, and the fixtures in `scripts/fixtures/real_digits.json` are how that gets
+corrected — a real drawing, labelled by a human, added to the regression so it can never
+come back.
 
 ---
 

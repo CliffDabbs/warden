@@ -54,6 +54,7 @@ from starlette.websockets import WebSocketDisconnect         # noqa: E402
 
 from warden.auth import COOKIE, Auth, parse_users            # noqa: E402
 from warden.config import Settings                           # noqa: E402
+from warden.auth import _PUBLIC_WRITE
 from warden.main import build_app                            # noqa: E402
 
 SAFE = {"GET", "HEAD", "OPTIONS"}
@@ -112,11 +113,39 @@ def main() -> int:
 
     # ── 2. …and may change nothing at all ────────────────────────────────────
     head("signed out: every mutating route refuses")
-    routes = mutating_routes(app)
+    # There is exactly one deliberate exception, and it is pinned here rather than
+    # skipped: the Numbers page records a child's practice and he has no account. If
+    # someone adds a second entry to _PUBLIC_WRITE, this fails and they have to come
+    # and say why — which is the whole point of sweeping the routes in the first place.
+    check(_PUBLIC_WRITE == {"/api/practice/attempt"},
+          "the public-write list is still just the child's practice page",
+          f"got {sorted(_PUBLIC_WRITE)}")
+    routes = [r for r in mutating_routes(app) if r[1] not in _PUBLIC_WRITE]
     check(len(routes) >= 15, f"swept {len(routes)} mutating routes off the app itself")
     for method, path in routes:
         r = client.request(method, path, json={})
         check(r.status_code == 401, f"{method} {path} -> 401", f"got {r.status_code}")
+
+    head("signed out: the practice page works, but cannot award itself anything")
+    r = client.post("/api/practice/attempt", json={"task_id": "nope", "boxes": []})
+    check(r.status_code != 401, "a signed-out child may record practice",
+          f"got {r.status_code}")
+    check(r.status_code == 409, "…and an unknown number is refused on its merits",
+          f"got {r.status_code}")
+    # The real protection is not the gate, it is that the answer never left the server:
+    # a forged request cannot claim a pass, because nothing in it is trusted to say so.
+    task = app.state.ctx.practice.next_task("luke")
+    day = app.state.ctx.practice.today()
+    before = app.state.ctx.db.practice_day("luke", day)["right"]
+    r = client.post("/api/practice/attempt", json={
+        "task_id": task["task_id"], "passed": True, "boxes": [],
+        "digits": [{"verdict": "pass"}]})
+    after = app.state.ctx.db.practice_day("luke", day)["right"]
+    check(r.status_code == 200 and r.json()["passed"] is False,
+          "claiming a pass in the request body does not make it one",
+          f"got {r.status_code} {r.text[:120]}")
+    check(after == before, "…and the day's tally does not move",
+          f"{before} -> {after}")
 
     head("signed out: the gate does not depend on the router")
     # The router only matches uppercase methods, so a lowercase verb would 405 anyway —

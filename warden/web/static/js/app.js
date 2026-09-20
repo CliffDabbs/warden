@@ -186,10 +186,16 @@ async function refreshAuth() {
   } finally { authRefreshing = false; }
 }
 
+/* Writes a signed-out visitor may still make. Mirrors _PUBLIC_WRITE in auth.py:
+ * the Numbers page is used by a child who has no account, and the server lets this
+ * one through. Without the same exception here the gate below would refuse it before
+ * it ever left the browser. */
+const PUBLIC_WRITES = new Set(["/practice/attempt"]);
+
 const API = {
   base: "/api",
   async req(method, path, body) {
-    if (method !== "GET" && !canControl()) {
+    if (method !== "GET" && !canControl() && !PUBLIC_WRITES.has(path)) {
       const err = new Error(READ_ONLY); err.status = 401; err.readOnly = true;
       throw err;
     }
@@ -2102,10 +2108,459 @@ function renderAbout() {
   return wrap;
 }
 
+/* ── Numbers: handwriting practice ──────────────────────────────────────────
+ * Luke writes 2, 3, 5 and 7 back to front. This page reads him a number in words, he
+ * draws the digits with the mouse, and the server says which ones came out the right
+ * way round.
+ *
+ * The page judges nothing. Strokes go to /api/practice/attempt and a verdict comes
+ * back, so what he is told and what the day's tally counts can never disagree — and
+ * the tally is the thing that will unlock streaming. The guide it animates after a
+ * miss is the server's own glyph, for the same reason.
+ *
+ * Every control here is marked data-ro: this is the one page meant to be used by
+ * someone with no Warden account, and it is the only page whose buttons a signed-out
+ * visitor keeps. */
+
+const PAD_INK = 9;                      // stroke width in box pixels
+const PAD_MAX = { w: 132, h: 176 };     // a box at full size
+
+function padState() {
+  if (!store.practice) {
+    store.practice = { task: null, boxes: [], result: null, checking: false,
+                       stats: null, startedAt: 0, advance: 0 };
+  }
+  return store.practice;
+}
+
+/** Box size that fits `n` of them across the viewport, capped at PAD_MAX.
+ *
+ *  The gaps and the card's own padding are subtracted exactly rather than guessed at:
+ *  a five-digit number is five boxes plus four gaps, and on a phone the difference
+ *  between approximately and exactly is the last box falling off the row. */
+function padSize(n) {
+  const narrow = window.innerWidth < 560;
+  const gap = narrow ? 8 : 12;                  // must match .pad-row's gap
+  const room = Math.max(200, Math.min(window.innerWidth, 900) - (narrow ? 24 : 44));
+  const w = Math.max(48, Math.min(PAD_MAX.w, Math.floor((room - gap * (n - 1)) / n)));
+  return { w, h: Math.round(w * PAD_MAX.h / PAD_MAX.w) };
+}
+
+async function loadPractice(fresh) {
+  const P = padState();
+  try {
+    const stats = await API.get("/practice/stats");
+    P.stats = stats.today;
+    P.secondOpinion = stats.second_opinion;
+  } catch { /* the tally is decoration; never block writing on it */ }
+  if (fresh || !P.task) await newTask();
+}
+
+async function newTask() {
+  const P = padState();
+  P.result = null;
+  P.checking = false;
+  clearTimeout(P.advance);
+  try {
+    P.task = await API.get("/practice/next");
+    P.boxes = Array.from({ length: P.task.boxes }, () => ({ strokes: [] }));
+    P.startedAt = Date.now();
+  } catch (e) {
+    toast(`Could not get a number: ${e.message}`, "error");
+  }
+}
+
+/* ── the view ───────────────────────────────────────────────────────────── */
+function renderNumbers() {
+  const P = padState();
+  const wrap = h("div", {});
+  wrap.append(h("div", { class: "section-head" },
+    h("h2", {}, "Numbers"),
+    P.stats ? scoreStrip(P.stats) : null));
+
+  if (!P.task) { wrap.append(loading()); return wrap; }
+
+  const size = padSize(P.task.boxes);
+  const res = P.result;
+  const card = h("div", { class: "card pad-card" });
+
+  // "You wrote" only once it is actually marked — during a nudge he is still writing
+  // it, and telling him he has finished is both wrong and discouraging.
+  const done = res && res.mode !== "nudge";
+  card.append(h("div", { class: "pad-prompt" },
+    h("div", { class: "pad-ask" }, done ? "You wrote" : "Write this number"),
+    h("div", { class: "pad-words" }, P.task.words)));
+
+  // One canvas per digit. Strokes live in the store, so a re-render repaints what
+  // was drawn instead of wiping it.
+  const row = h("div", { class: "pad-row" });
+  const marks = (res && res.mode !== "nudge" && res.digits) || null;
+  P.boxes.forEach((box, i) => row.append(digitBox(i, box, size, marks && marks[i])));
+  card.append(row);
+
+  // A nudge is NOT a result as far as the boxes are concerned: they stay unmarked
+  // and still drawable, because the whole point is that he goes back and fixes one.
+  if (!res || res.mode === "nudge") {
+    if (res) card.append(nudgePanel(res));
+    card.append(h("div", { class: "pad-actions" },
+      h("button", {
+        class: "btn btn-primary btn-lg", "data-ro": "", disabled: P.checking,
+        onclick: checkNumber,
+      }, P.checking ? "Checking…" : (res ? "Check it again" : "Check it")),
+      h("button", {
+        class: "btn btn-ghost", "data-ro": "", disabled: P.checking,
+        onclick: () => { P.boxes.forEach((b) => (b.strokes = [])); render(); },
+      }, "Rub it all out")));
+  } else {
+    card.append(verdictPanel(res));
+  }
+  wrap.append(card);
+
+  if (P.secondOpinion && !P.secondOpinion.available) {
+    wrap.append(h("p", { class: "pad-note" },
+      "Checking shapes on this machine only — ", P.secondOpinion.why,
+      ". Warden will still spot a back-to-front digit; it just has no second opinion " +
+      "to check itself against."));
+  }
+  return wrap;
+}
+
+/** Today's score, and the streak — the only nod to a game this page makes. */
+function scoreStrip(s) {
+  return h("div", { class: "pad-score" },
+    h("span", { class: "pad-score-num" }, String(s.right)),
+    h("span", { class: "pad-score-lbl" }, `right today`),
+    s.tried ? h("span", { class: "pad-score-sep" }, "·") : null,
+    s.tried ? h("span", { class: "pad-score-lbl" }, `${s.tried} tried`) : null,
+    s.corrected ? h("span", { class: "pad-score-sep" }, "·") : null,
+    s.corrected ? h("span", { class: "pad-score-lbl" },
+      `${s.first_time} first time`) : null,
+    s.streak > 1 ? h("span", { class: "pad-streak" }, `${s.streak} in a row`) : null);
+}
+
+/* ── one box ────────────────────────────────────────────────────────────── */
+function digitBox(i, box, size, verdict) {
+  const dpr = Math.min(3, window.devicePixelRatio || 1);
+  const cv = h("canvas", {
+    class: "pad-canvas", width: Math.round(size.w * dpr), height: Math.round(size.h * dpr),
+    style: `width:${size.w}px;height:${size.h}px`,
+    "aria-label": `box ${i + 1}`,
+  });
+  const ctx = cv.getContext("2d");
+  ctx.scale(dpr, dpr);
+  const paint = () => paintBox(ctx, box, size, verdict);
+  paint();
+
+  if (!verdict) wireDrawing(cv, box, size, paint);
+
+  const cls = "pad-box" + (verdict ? (verdict.verdict === "pass" ? " is-ok" : " is-bad") : "");
+  return h("div", { class: cls },
+    cv,
+    verdict
+      ? h("div", { class: "pad-mark" }, verdict.verdict === "pass" ? "✓" : "✗")
+      : h("button", {
+          class: "pad-rub", "data-ro": "", title: "Rub this one out",
+          onclick: () => { box.strokes = []; paint(); },
+        }, "⌫"));
+}
+
+/** Pointer drawing. Pointer events rather than mouse events so a tablet or a stylus
+ *  works too, but the mouse is what this was built for. */
+function wireDrawing(cv, box, size, paint) {
+  let live = null;
+  const at = (e) => {
+    const r = cv.getBoundingClientRect();
+    return [ (e.clientX - r.left) * size.w / r.width,
+             (e.clientY - r.top)  * size.h / r.height ];
+  };
+  cv.addEventListener("pointerdown", (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    e.preventDefault();
+    cv.setPointerCapture(e.pointerId);
+    live = [at(e)];
+    box.strokes.push(live);
+    paint();
+  });
+  cv.addEventListener("pointermove", (e) => {
+    if (!live) return;
+    e.preventDefault();
+    const p = at(e);
+    const last = live[live.length - 1];
+    // Drop sub-pixel jitter: it triples the point count and tells the matcher nothing.
+    if (Math.hypot(p[0] - last[0], p[1] - last[1]) < 1.2) return;
+    live.push(p);
+    paint();
+  });
+  const end = () => {
+    if (!live) return;
+    if (live.length < 2) box.strokes.pop();     // a click, not a stroke
+    live = null;
+    paint();
+  };
+  cv.addEventListener("pointerup", end);
+  cv.addEventListener("pointercancel", end);
+  cv.addEventListener("pointerleave", end);
+}
+
+function paintBox(ctx, box, size, verdict) {
+  ctx.clearRect(0, 0, size.w, size.h);
+  // School-exercise-book guides: a baseline and a dashed middle.
+  ctx.save();
+  ctx.strokeStyle = "rgba(154,163,184,.28)";
+  ctx.lineWidth = 1;
+  ctx.setLineDash([4, 5]);
+  ctx.beginPath();
+  ctx.moveTo(8, size.h / 2); ctx.lineTo(size.w - 8, size.h / 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.strokeStyle = "rgba(154,163,184,.45)";
+  ctx.beginPath();
+  ctx.moveTo(8, size.h - 14); ctx.lineTo(size.w - 8, size.h - 14);
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.strokeStyle = verdict
+    ? (verdict.verdict === "pass" ? "#3ecf8e" : "#ff6b6b")
+    : "#e7eaf2";
+  ctx.lineWidth = PAD_INK;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  for (const s of box.strokes) {
+    if (!s.length) continue;
+    ctx.beginPath();
+    ctx.moveTo(s[0][0], s[0][1]);
+    for (let i = 1; i < s.length; i++) ctx.lineTo(s[i][0], s[i][1]);
+    if (s.length === 1) ctx.lineTo(s[0][0] + 0.1, s[0][1]);
+    ctx.stroke();
+  }
+}
+
+/** A black-on-white thumbnail of one box, for the vision check.
+ *  Rendered fresh rather than lifted off the visible canvas: that one is light ink on
+ *  a dark card with guide lines through it, which is not what a digit looks like. */
+function boxPng(box, size) {
+  if (!box.strokes.length) return "";
+  const W = 96, H = 128;
+  const off = document.createElement("canvas");
+  off.width = W; off.height = H;
+  const c = off.getContext("2d");
+  c.fillStyle = "#ffffff"; c.fillRect(0, 0, W, H);
+  c.strokeStyle = "#111111";
+  c.lineWidth = Math.max(3, PAD_INK * (W / size.w));
+  c.lineCap = "round"; c.lineJoin = "round";
+  for (const s of box.strokes) {
+    if (!s.length) continue;
+    c.beginPath();
+    c.moveTo(s[0][0] * W / size.w, s[0][1] * H / size.h);
+    for (let i = 1; i < s.length; i++) c.lineTo(s[i][0] * W / size.w, s[i][1] * H / size.h);
+    c.stroke();
+  }
+  return off.toDataURL("image/png");
+}
+
+/* ── checking ───────────────────────────────────────────────────────────── */
+async function checkNumber() {
+  const P = padState();
+  if (P.checking || !P.task) return;
+  if (!P.boxes.some((b) => b.strokes.length)) {
+    toast("Draw the number first", "warn");
+    return;
+  }
+  const size = padSize(P.task.boxes);
+  P.checking = true;
+  render();
+  try {
+    const res = await API.post("/practice/attempt", {
+      task_id: P.task.task_id,
+      ms: Math.min(600000, Date.now() - P.startedAt),
+      boxes: P.boxes.map((b) => ({ strokes: b.strokes, png: boxPng(b, size) })),
+    });
+    P.result = res;
+    P.stats = res.stats;
+    // Got it: say so and move straight on — the reward is the next number, not a
+    // dialog to dismiss. A number he went back and fixed gets a beat longer, because
+    // working it out himself is the bit worth letting land.
+    if (res.passed) P.advance = setTimeout(() => {
+      if (store.view === "numbers") nextNumber();
+    }, res.try > 1 ? 2400 : 1500);
+  } catch (e) {
+    if (String(e.message).includes("expired")) { await newTask(); toast("Here's a fresh number", "warn"); }
+    else toast(`Could not check that: ${e.message}`, "error");
+  } finally {
+    P.checking = false;
+    render();
+  }
+}
+
+async function nextNumber() {
+  await newTask();
+  render();
+}
+
+/** "You've got one wrong." — the count, and nothing else.
+ *
+ *  Being told WHICH box is wrong is a different exercise from finding it, and finding
+ *  it is the one he needs when nobody is checking. So on these numbers the server
+ *  withholds the verdicts, the guides and the number itself; the page has nothing to
+ *  leak even if it wanted to. The next check always tells him, so he cannot get stuck:
+ *  pressing "Check it again" unchanged is itself the way out. */
+function nudgePanel(res) {
+  const n = res.wrong_count;
+  const word = n === 1 ? "one" : n === 2 ? "two" : String(n);
+  return h("div", { class: "pad-nudge" },
+    h("div", { class: "pad-nudge-head" }, `You've got ${word} wrong`),
+    h("div", { class: "pad-nudge-sub" },
+      n === 1 ? "Have another look — which one is it?"
+              : "Have another look — which ones are they?"),
+    h("div", { class: "pad-nudge-hint" },
+      "Rub out the one you want to change and write it again."));
+}
+
+/** What came back: the headline, the coaching line per wrong digit, and the guide. */
+function verdictPanel(res) {
+  const wrong = res.digits.filter((d) => d.verdict !== "pass");
+  const panel = h("div", { class: "pad-verdict " + (res.passed ? "is-ok" : "is-bad") });
+
+  panel.append(h("div", { class: "pad-headline" },
+    res.passed
+      ? (res.try > 1 ? `You found it! That's ${res.number}` : `Yes! That's ${res.number}`)
+      : "Nearly — let's look at that one"));
+
+  if (!res.passed) {
+    // One guide per digit that went wrong, not per box: two backwards 3s in a number
+    // is one thing to learn, shown once.
+    const seen = new Set();
+    for (const d of wrong) {
+      if (seen.has(d.expect)) continue;
+      seen.add(d.expect);
+      panel.append(h("div", { class: "pad-fix" },
+        guideCanvas(d.expect, res.guides[String(d.expect)]),
+        h("div", { class: "pad-fix-text" },
+          h("div", { class: "pad-fix-why" }, d.why),
+          d.verdict === "backwards"
+            ? h("div", { class: "pad-fix-hint" }, "Watch which way it faces.")
+            : null)));
+    }
+  }
+
+  panel.append(h("div", { class: "pad-actions" },
+    h("button", { class: "btn btn-primary btn-lg", "data-ro": "", onclick: nextNumber },
+      res.passed ? "Next number" : "Try another number")));
+  panel.append(padAudit(res));
+  return panel;
+}
+
+/** The working, per digit — collapsed, for whoever is asking "why did it say that?".
+ *
+ *  Both judges are shown side by side and neither is summarised away, because the one
+ *  thing this page got badly wrong was invisible until the strokes were re-scored by
+ *  hand: Claude was overruling the shape judge on a mirrored 7 and nothing in the
+ *  record said so. `own` and `mirror` are the distances to the expected digit's glyph
+ *  and to that glyph flipped; whichever is smaller is the way Warden thinks it faces. */
+function padAudit(res) {
+  const rows = res.digits.map((d) => {
+    const s = d.shape || {};
+    const c = d.claude;
+    const saw = c && c.digit != null
+      ? `${c.digit}${c.mirrored ? " reversed" : ""}${c.unclear ? " (unsure)" : ""}`
+      : (d.claude_note || "not asked");
+    const disagrees = c && c.digit != null
+      && (c.digit !== d.expect || !!c.mirrored !== !!d.mirrored);
+    return h("tr", { class: disagrees ? "pad-audit-split" : null },
+      h("td", {}, String(d.expect)),
+      h("td", { class: d.verdict === "pass" ? "is-ok" : "is-bad" }, d.verdict),
+      h("td", {}, s.facing || "—"),
+      h("td", {}, s.own_score != null ? s.own_score.toFixed(3) : "—"),
+      h("td", {}, s.mirror_score != null ? s.mirror_score.toFixed(3) : "—"),
+      h("td", {}, saw),
+      h("td", {}, d.decided_by || "shape"));
+  });
+  return h("details", { class: "pad-audit" },
+    h("summary", {}, `How that was judged · ${res.judged_by}`),
+    h("table", { class: "pad-audit-table" },
+      h("thead", {}, h("tr", {},
+        ...["digit", "verdict", "faces", "own", "mirror", "claude saw", "decided by"]
+          .map((t) => h("th", {}, t)))),
+      h("tbody", {}, ...rows)),
+    h("p", { class: "pad-audit-note" },
+      "Which way round it faces is decided here, offline, from ",
+      h("em", {}, "own"), " vs ", h("em", {}, "mirror"),
+      " — the same drawing always gives the same answer. Claude is asked only which "
+      + "digit it is; it cannot overturn the facing. A highlighted row is the two "
+      + "disagreeing, which is worth knowing about and never silently resolved."));
+}
+
+/** The correct digit, drawn stroke by stroke on a loop, with a dot leading the way.
+ *  It traces the server's own glyph — the same points the judge measures against. */
+function guideCanvas(digit, strokes) {
+  const W = 84, H = 112;
+  const dpr = Math.min(3, window.devicePixelRatio || 1);
+  const cv = h("canvas", {
+    class: "pad-guide", width: W * dpr, height: H * dpr,
+    style: `width:${W}px;height:${H}px`, "aria-label": `how to write ${digit}`,
+  });
+  const ctx = cv.getContext("2d");
+  ctx.scale(dpr, dpr);
+  if (!strokes || !strokes.length) return cv;
+
+  // Glyph coordinates are a unit box with height 1; fit them with a margin.
+  const pad = 10, sc = (H - pad * 2);
+  const px = (p) => [pad + p[0] * sc + (W - pad * 2 - 0.62 * sc) / 2, pad + p[1] * sc];
+  const flat = strokes.map((s) => s.map(px));
+  const lens = flat.map((s) => s.reduce((a, p, i) => i ? a + Math.hypot(p[0] - s[i-1][0], p[1] - s[i-1][1]) : 0, 0));
+  const total = lens.reduce((a, b) => a + b, 0) || 1;
+
+  let t0 = 0;
+  const frame = (ts) => {
+    if (!cv.isConnected) return;                 // re-rendered away; let the loop die
+    if (!t0) t0 = ts;
+    const cycle = 2600, hold = 700;
+    const p = Math.min(1, ((ts - t0) % (cycle + hold)) / cycle);
+    ctx.clearRect(0, 0, W, H);
+    // the finished shape, ghosted, so the destination is always visible
+    ctx.strokeStyle = "rgba(154,163,184,.22)";
+    ctx.lineWidth = 7; ctx.lineCap = "round"; ctx.lineJoin = "round";
+    for (const s of flat) {
+      ctx.beginPath(); ctx.moveTo(s[0][0], s[0][1]);
+      for (let i = 1; i < s.length; i++) ctx.lineTo(s[i][0], s[i][1]);
+      ctx.stroke();
+    }
+    // the moving nib
+    let want = p * total, tip = null;
+    ctx.strokeStyle = "#6d8cff";
+    for (let si = 0; si < flat.length; si++) {
+      const s = flat[si];
+      if (want <= 0) break;
+      ctx.beginPath(); ctx.moveTo(s[0][0], s[0][1]);
+      let used = 0;
+      for (let i = 1; i < s.length && used < want; i++) {
+        const seg = Math.hypot(s[i][0] - s[i-1][0], s[i][1] - s[i-1][1]);
+        if (used + seg <= want) { ctx.lineTo(s[i][0], s[i][1]); tip = s[i]; }
+        else {
+          const f = (want - used) / seg;
+          tip = [s[i-1][0] + (s[i][0] - s[i-1][0]) * f, s[i-1][1] + (s[i][1] - s[i-1][1]) * f];
+          ctx.lineTo(tip[0], tip[1]);
+        }
+        used += seg;
+      }
+      ctx.stroke();
+      want -= lens[si];
+    }
+    if (tip) {
+      ctx.fillStyle = "#8aa2ff";
+      ctx.beginPath(); ctx.arc(tip[0], tip[1], 4.5, 0, 6.3); ctx.fill();
+    }
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+  return cv;
+}
+
 /* ── main render ────────────────────────────────────────────────────────── */
 const VIEWS = {
   dashboard: renderDashboard,
   reminders: renderReminders,
+  numbers: renderNumbers,
   devices: renderDevices,
   rules: renderRules,
   sources: renderSources,
@@ -2121,7 +2576,10 @@ function render() {
     t.classList.toggle("is-active", t.dataset.view === store.view));
   const mount = $("#view");
   const build = VIEWS[store.view] || renderDashboard;
-  const ro = authOn() && !canControl();
+  // Every other view loses its controls when signed out and says so. Numbers does
+  // not: it is built for someone who will never have an account, so the banner would
+  // be telling the wrong person to go and sign in.
+  const ro = authOn() && !canControl() && store.view !== "numbers";
   mount.replaceChildren(...(ro ? [readOnlyBanner(), build()] : [build()]));
   applyReadOnly();
   updateChrome();
@@ -2141,6 +2599,7 @@ async function loadView(view) {
         .catch(() => { store.hostServices = []; });
     }
     else if (view === "reminders") { store.reminders = await API.get("/reminders"); }
+    else if (view === "numbers") { await loadPractice(); }
     else if (view === "rules") { store.rules = await API.get("/rules"); }
     else if (view === "sources") {
       const [srcs, sigs] = await Promise.all([API.get("/sources"), API.get("/signals")]);

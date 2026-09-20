@@ -63,6 +63,7 @@ class AppContext:
         self.hosts: Any = None          # HostControl (start/stop services over SSH)
         self.auth: Any = None           # Auth (login gate; None/disabled = open)
         self.overrides: Any = None      # OverrideKeeper (expires timed device unblocks)
+        self.practice: Any = None       # PracticeService (number handwriting page)
 
     # ── audit + change notification ──────────────────────────────────────────
     async def audit(self, actor: str, action: str, target: str = "",

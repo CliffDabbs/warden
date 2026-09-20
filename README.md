@@ -2,8 +2,9 @@
 
 A parental-control hub for one household. It runs as a single container on your LAN and
 gives you **web controls over AdGuard Home**, a **plain-English rules engine**, a
-**school-day Reminders page**, and **pluggable scrapers** that read your kids' school and
-learning portals to decide when the rules apply.
+**school-day Reminders page**, a **handwriting practice page** for a child who reverses
+his digits, and **pluggable scrapers** that read your kids' school and learning portals to
+decide when the rules apply.
 
 ```
 "At 8pm every day, disable all kids devices."
@@ -36,7 +37,8 @@ copy .env.example .env
 .venv\Scripts\python.exe -m warden
 ```
 
-Either way: <http://localhost:8080>.
+The container publishes on port 80, so: <http://localhost/>. Running from the venv
+instead, Warden serves on `WARDEN_PORT` itself: <http://localhost:8080>.
 
 **It boots with nothing configured.** No AdGuard reachable → an in-memory fake, so the
 whole UI still works. No LLM backend at all — no `ANTHROPIC_API_KEY` *and* no `claude` CLI on PATH — → rules compile with a built-in parser, and

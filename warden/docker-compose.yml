@@ -10,12 +10,16 @@ services:
     restart: unless-stopped
     env_file: .env
     ports:
-      - "8080:8080"
+      # Warden answers on http://<host>/ with nobody having to remember a port, which
+      # matters most for the one page a child opens. Only the PUBLISHED side is 80;
+      # inside, the app stays on an unprivileged port. Both sides read WARDEN_PORT
+      # from .env, so changing it there cannot leave the mapping aimed at the old one.
+      - "80:${WARDEN_PORT:-8080}"
     # Surfaces a real health state in `docker ps` instead of a bare "Up" — a hung
     # server still counts as running, and unless-stopped would never notice.
     healthcheck:
       test: ["CMD", "python", "-c",
-             "import httpx; httpx.get('http://127.0.0.1:8080/healthz', timeout=5).raise_for_status()"]
+             "import os, httpx; httpx.get('http://127.0.0.1:' + os.environ.get('WARDEN_PORT', '8080') + '/healthz', timeout=5).raise_for_status()"]
       interval: 30s
       timeout: 10s
       start_period: 20s
@@ -37,4 +41,8 @@ services:
       - ./data:/app/data
     # AdGuard is on the LAN; host networking is the simplest way to reach 10.7.11.29.
     # If you prefer bridge networking, remove this and ensure ADGUARD_URL is reachable.
+    # NOTE: host networking ignores `ports:` entirely — the app is then reachable on
+    # whatever WARDEN_PORT says, so serving on 80 means setting WARDEN_PORT=80 in .env
+    # (and on Linux that is a privileged port, so the container needs to run as root
+    # or be granted CAP_NET_BIND_SERVICE).
     # network_mode: host

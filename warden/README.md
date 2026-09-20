@@ -32,6 +32,7 @@ This repo used to drive AdGuard through Home Assistant (see `../packages`, `../i
         ▼              ▼                     ▼                        ▼
    Dashboard     AdGuard service      Rules engine            Source registry
    Reminders     (live + fake)        + scheduler              (pluggable)
+   Numbers
    Devices        clients/services    ⏰ cron + signal          ┌ atom      (Google SSO,
    Rules          rules/protection    🧠 LLM evaluator         │            captured once)
    Sources                             (self-scheduling)       ├ weduc     (form login,
@@ -65,7 +66,8 @@ copy .env.example .env        # set ADGUARD_PASS (and optionally ANTHROPIC_API_K
 .venv\Scripts\python.exe -m warden
 ```
 
-Open <http://localhost:8080>.
+Open <http://localhost:8080>. (Run this way, Warden serves on `WARDEN_PORT` directly —
+the container is what publishes it on port 80.)
 
 ## Quick start (container)
 
@@ -452,6 +454,72 @@ Class relevance is data-driven: the class names come from the audience tags the 
 itself puts on posts, so another class's swimming slot stays off the page without any
 hard-coded roster.
 
+### Number handwriting (`warden/practice.py`)
+
+The **Numbers** tab is the one page a child drives. Luke writes 2, 3, 5 and 7 back to front,
+so it reads him a number in words — *"three thousand, five hundred and seventy-two"* — and
+he draws the digits into boxes with the mouse. Numbers run from 100 to 99999, and the
+target digits scale with the length, so roughly four digits in five are ones he turns
+round.
+
+Each digit is stored as a skeleton stroke path. A drawing is resampled, scaled by
+**height** (so a thin "1" stays thin) and compared by symmetric chamfer distance against
+the expected digit's glyph and against that glyph's **mirror**. Whichever is nearer is
+which way Warden thinks it faces. 0 and 8 are excluded from the reversal verdict by
+measuring their own mirror symmetry, not by a hard-coded list.
+
+**Two judges, each asked only what it is good at.** The split is not a hedge; it was
+measured, and the first real session is what measured it:
+
+| | which way round is it? | which digit is it? |
+|---|---|---|
+| shape matcher | **6/6** — always decides this | 3/6 — recorded, decides nothing |
+| Claude vision | 5/6 — recorded, decides nothing | **6/6** — decides this |
+
+Comparing a drawing against `5` and `mirror(5)` is a *controlled* comparison: both
+candidates carry the same mismatch between a skeleton template and a seven-year-old with
+a mouse, so the mismatch cancels and what is left is the thing being measured. Ranking
+that same drawing against all twenty templates is not controlled, and it duly called a
+good 7 a 9 and a good 5 a 6. So the matcher decides facing — deterministically, offline,
+in about two milliseconds — and Claude decides identity. **Claude cannot overturn the
+facing**, which is exactly what it did before this split existed: it read a mirrored 7 as
+upright and the page told a child his backwards 7 was fine.
+
+With no LLM backend the page still does its job — it checks which way round each digit
+faces — but it does *not* verify that the digit is the right one. That is stated plainly
+rather than papered over.
+
+**Sometimes it withholds the answer.** About one number in three is *held back*: Warden
+says only "you've got one wrong" and leaves him to find it, because finding your own
+mistake is a different skill from being shown one. The withholding happens at the edge —
+the digits are judged and recorded in full, and the reply simply omits the verdicts, the
+guides and the number itself, so there is nothing in the browser to peek at. It is decided
+when the number is issued (so it cannot change mid-answer), the second check always
+reveals (so he cannot be stuck), and three or more wrong is always marked outright (a hunt
+for three errors is guessing, not correcting). `should_hold_back()` is those four
+conditions and nothing else.
+
+That makes an attempt row a **check**, not a number, so the day's tallies group by
+`task_id`: a number corrected on the second go is one number tried and one number right.
+`numbers_right_today` includes corrections; `numbers_first_time_today` is the stricter
+count, and both are on the bus.
+
+**Nothing overwrites anything.** Every verdict carries both judges' readings, the two
+distances the facing decision came from, and who decided: the page shows it under *"How
+that was judged"*, and each attempt puts a line in the Activity feed. The first session's
+bug was invisible for exactly as long as the record held only the final answer.
+
+`scripts/test_practice.py` pins the six real hand-drawn digits in
+`scripts/fixtures/real_digits.json` alongside the synthetic sweep — and the real ones are
+the ones that count, because the synthetic cases wobble the templates themselves, which
+preserves their proportions and flatters the matcher.
+
+Every attempt is recorded per digit, and the day's tally goes onto the signal bus as
+`practice.luke.numbers_right_today`. That is the wiring for *"keep streaming off until
+Luke has written ten numbers correctly today"* — a rule someone types, not a feature
+anyone has to build. The expected digits never leave the server, so the tally moves only
+by actually writing the number.
+
 ## ParentPay — clubs, with no second password (`warden/adapters/parentpay/`)
 
 Breakfast club and after-school club are **not** booked in Weduc. Weduc's Payments page
@@ -558,12 +626,19 @@ $env:ADGUARD_MODE="fake"; $env:WARDEN_PORT="8099"; $env:WARDEN_DB="data/smoke.db
 | Sources | `GET /api/sources` · `POST /{key}/run` · `GET /{key}/items` · `/{key}/history` · `/{key}/documents` · `GET/PUT/DELETE /{key}/target` |
 | Signals | `GET /api/signals` · `/{key}/history` · `POST /api/signals/emit` |
 | Reminders | `GET /api/reminders` · `POST /api/reminders/refresh` |
+| Practice | `GET /api/practice/{next,stats,glyphs}` · `POST /api/practice/attempt` |
 | AdGuard | `GET/POST/DELETE /api/adguard/rules` |
 | Other | `GET /ws` (live) · `GET /healthz` · `GET/POST /login` · `GET /logout` |
 
 With accounts configured, every `POST`/`PUT`/`DELETE` above answers **401** without a session
 cookie, as do `GET /api/llm[/{id}]` and `GET /api/hosts/{host}/discover`. Every other `GET`,
 and `/ws`, stay open. Full contract in `INTERFACES.md`.
+
+There is **one deliberate exception**: `POST /api/practice/attempt` is open, because the
+child using the Numbers page has no account and never will. It is safe to leave open
+because nothing in the request is trusted — the server holds the answer and judges the
+strokes, so a forged request cannot claim a pass, only log a failed attempt.
+`scripts/test_access_control.py` pins the exception list at exactly that one route.
 
 ## Security & scope
 

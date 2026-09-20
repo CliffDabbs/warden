@@ -73,6 +73,7 @@ def build_app() -> FastAPI:
     from .hosts import HostControl
     from .overrides import OverrideKeeper
     from .reminders import ReminderBuilder
+    from .practice import PracticeService
 
     ctx.adguard = build_adguard(settings, config)
     # devices under a live override are exempt from group writes; the service asks
@@ -89,6 +90,7 @@ def build_app() -> FastAPI:
     ctx.engine = RuleEngine(ctx)
     ctx.reader = DocumentReader(ctx)
     ctx.reminders = ReminderBuilder(ctx)
+    ctx.practice = PracticeService(ctx)
     ctx.registry = SourceRegistry(ctx)
     ctx.auth = Auth(settings)
 
@@ -99,8 +101,10 @@ def build_app() -> FastAPI:
         await ctx.engine.start()
         await ctx.registry.start()
         await ctx.overrides.start()
+        await ctx.practice.start()
         log.info("Warden ready — AdGuard mode=%s", ctx.adguard.mode)
         yield
+        await ctx.practice.stop()
         await ctx.overrides.stop()
         await ctx.registry.stop()
         await ctx.engine.stop()
@@ -116,7 +120,7 @@ def build_app() -> FastAPI:
     # routers
     from .api import (
         routes_state, routes_rules, routes_sources, routes_actions, routes_devices,
-        routes_reminders, ws,
+        routes_reminders, routes_practice, ws,
     )
     app.include_router(routes_state.router, prefix="/api")
     app.include_router(routes_rules.router, prefix="/api")
@@ -124,6 +128,7 @@ def build_app() -> FastAPI:
     app.include_router(routes_actions.router, prefix="/api")
     app.include_router(routes_devices.router, prefix="/api")
     app.include_router(routes_reminders.router, prefix="/api")
+    app.include_router(routes_practice.router, prefix="/api")
     app.include_router(ws.router)   # /ws (no prefix)
 
     # static SPA

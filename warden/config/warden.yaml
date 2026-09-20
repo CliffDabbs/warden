@@ -363,6 +363,30 @@ signals:
     source: parentpay
     subject: luke
     describe: "A club session tomorrow is still bookable and Luke is not booked in"
+  # Written by the Numbers page rather than by a scraper — the only signals here that
+  # come from something Luke does inside Warden itself. They are in the vocabulary so
+  # that "keep streaming off until Luke has written ten numbers correctly today" is a
+  # rule someone types, not a feature anyone has to build.
+  - key: "practice.luke.numbers_right_today"
+    type: number
+    source: practice
+    subject: luke
+    describe: "Numbers Luke has written correctly today — every digit the right way round, including ones he spotted and fixed himself"
+  - key: "practice.luke.numbers_first_time_today"
+    type: number
+    source: practice
+    subject: luke
+    describe: "Numbers Luke got right on the first go today, with no correction — the stricter count"
+  - key: "practice.luke.numbers_tried_today"
+    type: number
+    source: practice
+    subject: luke
+    describe: "Numbers Luke has attempted today, right or wrong"
+  - key: "practice.luke.reversals_today"
+    type: number
+    source: practice
+    subject: luke
+    describe: "Digits Luke wrote back to front today (a mirrored 2, 3, 5 or 7)"
 
 # Rules the system ships with (also editable/creatable in the UI). Each is authored
 # in plain English and compiled to a typed AST on load. These three are the user's
