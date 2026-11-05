@@ -118,6 +118,7 @@ function actionText(a) {
     case "set_service":    return `${onoff(a.state)} ${a.service} · ${a.group}`;
     case "set_group":      return `${a.state === "blocked" ? "disable all" : "enable all"} ${a.group} devices`;
     case "set_client":     return `${a.state === "blocked" ? "disable" : "enable"} ${a.client}`;
+    case "set_client_service": return `${a.state === "blocked" ? "block" : "allow"} ${a.service} on ${a.client}`;
     case "set_protection": return `protection ${a.enabled ? "on" : "off"}`;
     case "add_rule":       return `+ filter ${a.rule}`;
     case "remove_rule":    return `− filter ${a.rule}`;
@@ -133,6 +134,7 @@ const ICON_PATHS = {
   music:   `<path d="M9 18V6l11-2v11"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="15" r="3"/>`,
   gamepad: `<rect x="2.5" y="7.5" width="19" height="9" rx="4.5"/><path d="M7 11v3M5.5 12.5h3"/><circle cx="16" cy="11.5" r="1"/><circle cx="18" cy="13.5" r="1"/>`,
   message: `<path d="M4.5 5h15v10H9l-4.5 4V5z"/>`,
+  "rotate-ccw": `<path d="M3 4v6h6"/><path d="M3.5 13.5A8.5 8.5 0 1 0 6 6.5L3 10"/>`,
   shield:  `<path d="M12 3l7 3v5c0 5-3.5 8-7 9.5C8.5 19 5 16 5 11V6z"/><path d="M9 12l2 2 4-4.5"/>`,
   play:    `<path d="M7 4.5l12 7.5-12 7.5z"/>`,
   stop:    `<rect x="5.5" y="5.5" width="13" height="13" rx="2"/>`,
@@ -164,6 +166,12 @@ const READ_ONLY = "Read-only — sign in to change anything in Warden.";
  *  server is the one that decides, and it answers 401 either way. Guessing "no" here
  *  would grey out a parent's controls over a hiccup fetching /api/config. */
 function canControl() { return !store.auth || store.auth.can_control !== false; }
+/** May this browser press Run? Parents can; so can a kid account, which can do
+ *  nothing else. Running a source is "go and look again"; running a rule is "apply
+ *  the rule that already exists, now" — neither invents a decision. */
+function canRun() { return !store.auth || store.auth.can_run !== false; }
+/** The two things a kid may POST — mirrors `_KID_RUN` in auth.py. */
+const RUNNABLE = /^\/(sources|automations)\/[^/]+\/run(\?|$)/;
 /** Are there accounts at all? (false = Warden is wide open, nothing to sign in to.) */
 function authOn() { return !!(store.auth && store.auth.enabled); }
 function signInHref() { return "/login?next=" + encodeURIComponent(location.pathname); }
@@ -190,12 +198,13 @@ async function refreshAuth() {
  * the Numbers page is used by a child who has no account, and the server lets this
  * one through. Without the same exception here the gate below would refuse it before
  * it ever left the browser. */
-const PUBLIC_WRITES = new Set(["/practice/attempt"]);
+const PUBLIC_WRITES = new Set(["/practice/attempt", "/practice/check-now"]);
 
 const API = {
   base: "/api",
   async req(method, path, body) {
-    if (method !== "GET" && !canControl() && !PUBLIC_WRITES.has(path)) {
+    if (method !== "GET" && !canControl()
+        && !PUBLIC_WRITES.has(path) && !(canRun() && RUNNABLE.test(path))) {
       const err = new Error(READ_ONLY); err.status = 401; err.readOnly = true;
       throw err;
     }
@@ -234,21 +243,24 @@ const store = {
   config: null,       // /api/config summary
   auth: null,         // {enabled, public_view, user, can_control} — who we are
   status: null,       // AdGuardStatus (about view)
-  rules: [],          // Rule[]
+  automations: [],    // Automation[] — the rules
+  autoMeta: null,     // {llm}
+  autoCatalog: null,  // facts/groups/services/devices the builder picks from
+  autoDraft: "",      // the "describe an automation" box
+  autoEditing: null,  // automation id open in the builder, or "new"
+  autoEdit: null,     // the builder's working copy
+  autoTest: {},       // last test result, by automation id and by part
   sources: [],        // source dicts
   signals: [],        // Signal[] (live values)
   audit: [],          // AuditEntry[]
   holds: {},          // "group/service" -> manual hold info (evaluator won't touch)
-  draft: "",          // add-rule composer text (survives re-render)
-  preview: null,      // { compiled } | { error }
-  enableNew: true,    // "enabled" for new rules
-  editing: null,      // id of the rule whose text is open in the inline editor
-  editDraft: null,    // that editor's working text (survives re-render)
   targets: {},        // per-source weekly workload target, keyed by source key
   hostServices: [],   // managed services on hosts (start/stop over SSH)
   devices: [],        // DeviceInfo[] — every client AdGuard knows about
   durations: ["2h", "4h", "24h", "forever"],   // unblock windows offered by the API
   busyDevice: null,   // device name mid-request (disables its buttons)
+  unblocks: {},       // device -> [{service, until, expires_at}] unblocked by hand
+  devicesPage: null,  // GET /api/devices: devices, to sort, warnings, the watch
   protectionBusy: false,   // re-enable request in flight (protection gate)
   reminders: null,    // GET /reminders payload (school days, events, forms)
   remindersBusy: false,    // a re-read is in flight (it costs an LLM call)
@@ -256,6 +268,10 @@ const store = {
   remindersPoll: null,     // fallback timer while the message reading is still running
   showLlm: true,      // include the "llm_call" lines in the Activity feed
   llmOpen: null,      // id of the exchange whose transcript is on screen
+  attempts: null,     // GET /attempts payload (who tried which service), or {denied}
+  attemptsFilter: { hours: 24, service: "", outcome: "all", who: "all" },
+  attemptsMore: false,     // "show every row" expanded past the first screenful
+  attemptsPoll: null,      // refresh timer while the page is on screen
 };
 
 /** Merge live Signal(s) into store.signals, keyed by `key`. */
@@ -304,6 +320,7 @@ const live = {
   onMessage(msg) {
     switch (msg.type) {
       case "state":   if (msg.holds !== undefined) store.holds = msg.holds || {};
+                      if (msg.unblocks !== undefined) store.unblocks = msg.unblocks || {};
                       applySnapshot(msg.snapshot); break;
       case "signals": upsertSignals(msg.signals || []); if (store.view === "sources") render(); break;
       case "signal":  applySignal(msg.signal); break;
@@ -319,6 +336,7 @@ const live = {
 function applySnapshot(snap) {
   if (!snap) return;
   if (snap.holds !== undefined) store.holds = snap.holds || {};   // /api/state carries them
+  if (snap.unblocks !== undefined) store.unblocks = snap.unblocks || {};
   store.snapshot = snap;
   updateChrome();
   if (store.view === "dashboard") render();   // dashboard has no text inputs to lose
@@ -327,6 +345,7 @@ function applySignal(sig) {
   if (!sig) return;
   upsertSignals([sig]);
   applyTargetSignal(sig);
+  if (/^(handwriting|practice|atom)\./.test(sig.key || "")) refreshTodaySoon(sig.key);
   if (store.view === "sources") patchSignalValue(sig);  // keep simulate inputs intact
 }
 /** The weekly-target row's "today" figure IS these signals, so patch it from them
@@ -398,6 +417,11 @@ function updateChrome() {
 /** Who you are, in the top bar — and the way in or out.
  *  Nothing at all when no accounts are configured: there is no session to show, and a
  *  permanent "open access" badge would just be noise. The About page says it there. */
+function roleWord() {
+  const a = store.auth || {};
+  return a.role === "kid" ? "kid" : a.role === "parent" ? "" : "read-only";
+}
+
 function updateAuthBox() {
   const box = $("#authBox");
   if (!box) return;
@@ -406,6 +430,15 @@ function updateAuthBox() {
     box.replaceChildren(
       h("span", { class: "authbox-who", title: "Signed in — you can change things" },
         icon("shield", 14), store.auth.user || "signed in"),
+      h("a", { class: "btn btn-sm btn-ghost", href: "/logout" }, "Sign out"));
+  } else if ((store.auth || {}).role === "kid") {
+    // A kid is signed in, so offer Sign out rather than Sign in — telling someone
+    // who IS signed in to sign in is the kind of small wrongness that makes a child
+    // think the page is broken.
+    box.replaceChildren(
+      h("span", { class: "authbox-who", title: "Signed in — you can run the sources and rules" },
+        icon("shield", 14), store.auth.user || "signed in"),
+      h("span", { class: "authbox-ro", title: "You can run things, but not change them" }, "kid"),
       h("a", { class: "btn btn-sm btn-ghost", href: "/logout" }, "Sign out"));
   } else {
     box.replaceChildren(
@@ -437,10 +470,13 @@ function applyReadOnly() {
   const ro = authOn() && !canControl();
   mount.classList.toggle("is-readonly", ro);
   if (!ro) return;
+  const run = canRun();
   for (const el of mount.querySelectorAll("button, input, select, textarea")) {
     if (el.hasAttribute("data-ro")) continue;
+    // A kid account keeps the Run buttons and loses everything else.
+    if (run && el.hasAttribute("data-run")) continue;
     el.disabled = true;
-    if (!el.title) el.title = "Sign in to change this";
+    if (!el.title) el.title = run ? "That needs a grown-up" : "Sign in to change this";
   }
 }
 
@@ -651,11 +687,12 @@ function renderDashboard() {
   // one-tap presets, built entirely from config.quick_actions
   const quick = (store.config && Array.isArray(store.config.quick_actions))
     ? store.config.quick_actions : [];
-  if (quick.length) {
+  if (quick.length || canControl()) {
     const bar = h("div", { class: "quick-bar" },
       h("div", { class: "quick-title" }, "Quick actions"));
     const btns = h("div", { class: "quick-btns" });
     for (const q of quick) btns.append(quickButton(q));
+    btns.append(resetButton());
     bar.append(btns);
     wrap.append(bar);
   }
@@ -728,6 +765,59 @@ function hostServiceCard(s) {
     },
   }));
   return card;
+}
+
+/* Reset: every manual control away — hand-set switches, device unblocks, quick-action
+ * timers — and each switch back to the rules' last word (reset.py). The confirmation
+ * is the server's own preview, so it lists exactly what will happen. */
+function resetButton() {
+  const held = Object.keys(store.holds || {}).length;
+  const unb = Object.values(store.unblocks || {}).reduce((n, l) => n + l.length, 0);
+  const btn = h("button", {
+    class: "btn btn-quick btn-reset", type: "button",
+    title: "Clear every manual control and put things back the way the rules left them",
+    onclick: async () => {
+      btn.disabled = true;
+      try {
+        const p = await API.get("/actions/reset");
+        if (!confirm(resetSummary(p))) return;
+        const done = await API.post("/actions/reset");
+        toast(done.changes && done.changes.length
+          ? `Reset: ${done.changes.length} switch${done.changes.length === 1 ? "" : "es"} back to the rules`
+          : "Reset: manual controls cleared — everything already matched the rules",
+          (done.failed || []).length ? "warn" : "ok");
+        await refreshState();
+      } catch (e) { toast(`Reset: ${e.message}`, "error"); }
+      finally { btn.disabled = false; }
+    },
+  }, icon("rotate-ccw", 15), h("span", {}, "Reset to the rules"));
+  if (held + unb) btn.append(h("span", { class: "quick-timer" }, `${held + unb} by hand`));
+  return btn;
+}
+
+function resetSummary(p) {
+  const lines = ["Reset to the rules", ""];
+  const cleared = [];
+  if ((p.holds || []).length) cleared.push(`${p.holds.length} hand-set switch${p.holds.length === 1 ? "" : "es"} (${p.holds.map((x) => x.switch).join(", ")})`);
+  if ((p.unblocks || []).length) cleared.push(`${p.unblocks.length} device unblock${p.unblocks.length === 1 ? "" : "s"} (${p.unblocks.map((u) => `${u.service} on ${u.client}`).join(", ")})`);
+  if ((p.timers || []).length) cleared.push(`${p.timers.length} quick-action timer${p.timers.length === 1 ? "" : "s"}`);
+  lines.push(cleared.length ? "Clears: " + cleared.join("; ") : "No manual controls to clear.");
+  lines.push("");
+  if ((p.changes || []).length) {
+    lines.push(`Then puts back (${(p.rules || []).join(", ")}):`);
+    for (const c of p.changes.slice(0, 14)) lines.push(`  • ${c.device}: ${c.service} → ${c.to}`);
+    if (p.changes.length > 14) lines.push(`  … and ${p.changes.length - 14} more`);
+  } else {
+    lines.push("Every switch already matches the rules.");
+  }
+  if ((p.unknown || []).length) lines.push("", `${p.unknown.length} switch(es) no rule has decided lately are left as they are.`);
+  lines.push("", "The Plex server is left as it is (it's for everyone).", "", "Go ahead?");
+  return lines.join("\n");
+}
+
+async function refreshState() {
+  try { applySnapshot(await API.get("/state")); } catch { /* the WS push follows anyway */ }
+  render();
 }
 
 /** A single configurable quick-action button. */
@@ -804,10 +894,16 @@ function groupCard(g) {
   // client chips
   if ((g.clients || []).length) {
     body.append(h("div", { class: "clients-row", style: "margin-top:12px" },
-      ...g.clients.map((c) => h("span", {
-        class: "chip client-chip" + (c.online === false ? " offline" : ""),
-        title: (c.ids || []).join(", ") + (c.exists_in_adguard === false ? " (not in AdGuard)" : ""),
-      }, c.name, c.subject ? h("span", { class: "badge-muted", style: "color:var(--text-faint)" }, " · " + c.subject) : null)),
+      ...g.clients.map((c) => {
+        const mine = (store.unblocks || {})[c.name] || [];
+        return h("span", {
+          class: "chip client-chip" + (c.online === false ? " offline" : "") + (mine.length ? " has-unblock" : ""),
+          title: (c.ids || []).join(", ") + (c.exists_in_adguard === false ? " (not in AdGuard)" : "") +
+            (mine.length ? ` — unblocked by hand: ${mine.map((u) => u.service).join(", ")}` : ""),
+        }, c.name,
+        c.subject ? h("span", { class: "badge-muted", style: "color:var(--text-faint)" }, " · " + c.subject) : null,
+        mine.length ? h("span", { class: "badge badge-hold" }, `✋ ${mine.map((u) => svcName(u.service)).join(", ")}`) : null);
+      }),
     ));
   }
   card.append(body);
@@ -1230,210 +1326,6 @@ function remindersFoot(r) {
     clubLinks(r.clubs), btn);
 }
 
-// -- Rules -------------------------------------------------------------------
-function renderRules() {
-  const wrap = h("div", {});
-  wrap.append(composer());
-
-  wrap.append(h("div", { class: "section-head" },
-    h("h2", {}, "Rules"),
-    h("span", { class: "hint" }, `${store.rules.length} rule${store.rules.length === 1 ? "" : "s"}`)));
-
-  if (!store.rules.length) wrap.append(h("p", { class: "empty" }, "No rules yet — add one above."));
-  for (const r of store.rules) wrap.append(ruleCard(r));
-  return wrap;
-}
-
-function composer() {
-  const box = h("div", { class: "composer" });
-  box.append(
-    h("h2", {}, "Add a rule"),
-    h("p", { class: "sub" }, "Write it in plain English — Warden compiles it live below."),
-  );
-
-  const preview = h("div", { class: "preview", id: "rulePreview" });
-  const saveBtn = h("button", { class: "btn btn-primary", type: "button", disabled: true }, "Save rule");
-
-  const ta = h("textarea", {
-    id: "ruleDraft", rows: "2", value: store.draft,
-    placeholder: 'e.g. "At 8pm every day, block YouTube for the kids"',
-    oninput: (e) => { store.draft = e.target.value; schedulePreview(preview, saveBtn); },
-  });
-
-  saveBtn.addEventListener("click", async () => {
-    const text = store.draft.trim();
-    if (!text) return;
-    saveBtn.disabled = true;
-    try {
-      await API.post("/rules", { text, enabled: store.enableNew });
-      store.draft = ""; store.preview = null;
-      store.rules = await API.get("/rules");
-      toast("Rule saved", "ok"); render();
-    } catch (e) { toast("Save failed: " + e.message, "error"); saveBtn.disabled = false; }
-  });
-
-  box.append(
-    h("div", { class: "field" }, ta),
-    preview,
-    h("div", { class: "composer-actions" },
-      saveBtn,
-      h("label", { class: "enable-opt" },
-        toggle({ checked: store.enableNew, label: "Enable on save",
-          onchange: (v) => { store.enableNew = v; } }),
-        "Enabled on save"),
-    ),
-  );
-
-  // paint any preview we already have (e.g. after a re-render mid-typing)
-  paintPreview(preview, saveBtn);
-  return box;
-}
-
-let previewTimer = null, previewSeq = 0;
-/** Debounced live compile of the composer text via POST /rules/preview. */
-function schedulePreview(previewEl, saveBtn) {
-  clearTimeout(previewTimer);
-  const text = store.draft.trim();
-  if (!text) { store.preview = null; paintPreview(previewEl, saveBtn); return; }
-  previewEl.replaceChildren(h("span", { class: "pv-summary" }, h("span", { class: "spin" }), " compiling…"));
-  previewEl.className = "preview";
-  const seq = ++previewSeq;
-  previewTimer = setTimeout(async () => {
-    try {
-      const compiled = await API.post("/rules/preview", { text });
-      if (seq !== previewSeq) return;           // a newer keystroke won
-      store.preview = { compiled };
-    } catch (e) {
-      if (seq !== previewSeq) return;
-      store.preview = { error: e.message || "could not parse" };
-    }
-    paintPreview(previewEl, saveBtn);
-  }, 320);
-}
-
-/** Render store.preview into the preview box (no full re-render → keeps focus). */
-function paintPreview(previewEl, saveBtn) {
-  const p = store.preview;
-  if (!p) {
-    previewEl.className = "preview";
-    previewEl.replaceChildren(h("span", { style: "color:var(--text-faint)" },
-      "Compiled preview appears here as you type."));
-    if (saveBtn) saveBtn.disabled = true;
-    return;
-  }
-  if (p.error) {
-    previewEl.className = "preview err";
-    previewEl.replaceChildren(
-      h("div", { class: "pv-summary" }, "⚠︎ ", p.error));
-    if (saveBtn) saveBtn.disabled = true;
-    return;
-  }
-  const c = p.compiled;
-  const ti = triggerInfo(c.trigger);
-  previewEl.className = "preview ok";
-  previewEl.replaceChildren(
-    h("div", { class: "pv-summary" }, ti.icon + " ", c.summary || "(rule)"),
-    h("div", { class: "pv-line" },
-      h("span", { class: "pv-label" }, "when"),
-      h("span", { class: "chip" }, ti.label)),
-    h("div", { class: "pv-line" },
-      h("span", { class: "pv-label" }, "then"),
-      ...(c.actions || []).map((a) => h("span", { class: "chip" }, actionText(a)))),
-    (c.warnings && c.warnings.length)
-      ? h("ul", { class: "warn-list" }, ...c.warnings.map((w) => h("li", {}, "⚠︎ ", w))) : null,
-    typeof c.confidence === "number" && c.confidence < 1
-      ? h("div", { class: "pv-line" }, h("span", { class: "badge badge-warn" },
-          `confidence ${(c.confidence * 100).toFixed(0)}%`)) : null,
-  );
-  if (saveBtn) saveBtn.disabled = false;
-}
-
-function ruleCard(r) {
-  const c = r.compiled;
-  const dyn = !!(c && c.dynamic);          // evaluated live by the LLM against source data
-  const ti = dyn ? { icon: "🧠", label: "evaluated live by AI against source data" }
-                 : triggerInfo(c && c.trigger);
-  const card = h("div", { class: "rule" + (r.enabled ? "" : " is-off") });
-
-  card.append(h("div", { class: "trig", title: ti.label }, ti.icon));
-
-  const main = h("div", { class: "rule-main" });
-  if (store.editing === r.id) {
-    main.append(ruleEditor(r));
-    card.append(main);
-    return card;
-  }
-  main.append(h("div", { class: "rule-text" }, r.text));
-  if (dyn) main.append(h("div", { class: "rule-sum" }, "🧠 evaluated live against Luke's real progress each cycle"));
-  else if (c) main.append(h("div", { class: "rule-sum" }, c.summary || ti.label));
-  if (r.compile_error) main.append(h("div", { class: "rule-err" }, "compile error: " + r.compile_error));
-  // for dynamic rules the LLM's latest decision (reason) is the most useful thing to see
-  if (dyn && r.last_result)
-    main.append(h("div", { class: "rule-sum", style: "opacity:.72;font-style:italic" }, "last: " + r.last_result));
-
-  const meta = h("div", { class: "rule-meta" });
-  if (dyn) meta.append(h("span", { class: "badge badge-accent" }, "AI-evaluated"));
-  else if (c && c.actions) for (const a of c.actions) meta.append(h("span", { class: "chip" }, actionText(a)));
-  meta.append(h("span", { class: "badge badge-muted" }, r.source || "user"));
-  if (r.last_fired_at)
-    meta.append(h("span", { class: "badge" }, `${dyn ? "evaluated" : "fired"} ${timeAgo(r.last_fired_at)}`));
-  // a dynamic rule picks its own next wake-up from its text — show when, and why
-  if (dyn && r.next_check_at) {
-    meta.append(h("span", {
-      class: "badge badge-accent",
-      title: r.next_check_reason || "chosen by the AI from this rule's wording",
-    }, `next check ${whenAbs(r.next_check_at)}`));
-  }
-  main.append(meta);
-  // Warnings belong on every rule, dynamic included — "the model couldn't compile this,
-  // a parser did" is exactly the kind of thing that used to be invisible. Long sentences,
-  // so a line of their own rather than a badge.
-  if (c && c.warnings && c.warnings.length)
-    main.append(h("ul", { class: "warn-list" },
-      ...c.warnings.map((w) => h("li", {}, "⚠︎ ", w))));
-  if (dyn && r.next_check_reason)
-    main.append(h("div", { class: "rule-sum", style: "opacity:.6" },
-      "⏱ " + r.next_check_reason));
-  card.append(main);
-
-  // controls: enabled toggle, run-now, delete
-  const ctl = h("div", { class: "rule-ctl" });
-  ctl.append(toggle({
-    checked: r.enabled, label: `Enable rule: ${r.text}`,
-    onchange: async () => {
-      try { const upd = await API.post(`/rules/${r.id}/toggle`); mergeRule(upd); render(); }
-      catch (e) { toast("Toggle failed: " + e.message, "error"); }
-    },
-  }));
-  // Offered only when this rule's compile has something to say — a stored error, or a
-  // warning like "the model couldn't compile this". Same words, compiled again.
-  const needsRecompile = !!(r.compile_error || (c && c.warnings && c.warnings.length));
-  ctl.append(h("div", { class: "rule-btns" },
-    needsRecompile
-      ? h("button", {
-          class: "btn btn-sm", type: "button",
-          title: "Compile this rule again from the same text",
-          onclick: async (e) => {
-            e.target.disabled = true;
-            try {
-              mergeRule(await API.post(`/rules/${r.id}/recompile`));
-              toast("Recompiled", "ok"); render();
-            } catch (err) { toast("Recompile failed: " + err.message, "error"); }
-            finally { e.target.disabled = false; }
-          },
-        }, "Recompile")
-      : null,
-    h("button", { class: "btn btn-sm", type: "button",
-      onclick: () => editRule(r) }, icon("edit", 13), "Edit"),
-    h("button", { class: "btn btn-sm", type: "button", disabled: !c,
-      onclick: () => runRule(r) }, (c && c.dynamic) ? "Evaluate now" : "▶ Run now"),
-    h("button", { class: "btn btn-sm btn-danger", type: "button",
-      onclick: () => deleteRule(r) }, "Delete"),
-  ));
-  card.append(ctl);
-  return card;
-}
-
 /** Absolute-ish rendering for a future instant: "today 16:00" / "Mon 09:00". */
 function whenAbs(iso) {
   const d = new Date(iso);
@@ -1446,82 +1338,714 @@ function whenAbs(iso) {
   return `${d.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" })} ${hhmm}`;
 }
 
-/** Inline editor for a rule's English. Saving recompiles and clears its schedule. */
-function editRule(r) {
-  if (store.editing === r.id) { store.editing = null; render(); return; }
-  store.editing = r.id;
-  store.editDraft = r.text;
-  render();
+// -- Rules -------------------------------------------------------------------
+/* Trigger -> Rule -> Outcome, each written OR picked, each testable on its own.
+ * See docs/rules-rework-PLAN.md. Stored and served as "automations" (the IF part is
+ * called the rule), shown here simply as Rules. */
+
+const DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+/* ── deterministic summaries (so a card never misdescribes itself) ───────── */
+function trigDesc(t) {
+  if (!t) return "—";
+  const days = (d) => (d && d.length) ? ` on ${d.map((x) => DAY_NAMES[x]).join(", ")}` : "";
+  switch (t.kind) {
+    case "at":      return `at ${t.at}` + (t.days && t.days.length ? days(t.days) : " every day");
+    case "cron":    return `cron ${t.cron}`;
+    case "every":   return `every ${t.minutes} min` +
+      ((t.after || t.before) ? ` between ${t.after || "00:00"} and ${t.before || "23:59"}` : "") +
+      days(t.days);
+    case "on_fact": return t.fact === "*" ? "when anything the rule reads changes"
+                                          : `when ${t.fact} changes`;
+    case "manual":  return "only by hand";
+    default:        return t.kind || "—";
+  }
+}
+function opLabel(op) {
+  const c = store.autoCatalog;
+  return (c && c.comparator_labels && c.comparator_labels[op]) || op;
+}
+function exprDesc(e) {
+  if (!e) return "—";
+  if (e.kind === "fact") {
+    const bare = ["is", "is_not", "present", "missing"].includes(e.op);
+    return `${e.fact} ${opLabel(e.op)}` + (bare ? "" : ` ${JSON.stringify(e.value)}`);
+  }
+  if (e.kind === "time")
+    return "time" + (e.after ? ` after ${e.after}` : "") + (e.before ? ` before ${e.before}` : "");
+  if (e.kind === "weekday")
+    return `day is ${(e.days || []).map((d) => DAY_NAMES[d]).join(", ") || "—"}`;
+  if (e.kind === "not") return `not (${exprDesc(e.of)})`;
+  if (e.kind === "all" || e.kind === "any") {
+    const parts = (e.of || []).map(exprDesc);
+    if (!parts.length)
+      return e.kind === "all" ? "(nothing set — always true)" : "(nothing set — always false)";
+    return parts.join(e.kind === "all" ? " and " : " or ");
+  }
+  return e.kind;
+}
+function selDesc(s) {
+  if (!s) return "—";
+  if (s.kind !== "set") return actionText(s);        // a literal action from migration
+  const verb = s.state === "blocked" ? "block" : "allow";
+  if (s.client) return `${verb} ${s.service || "everything"} on ${s.client}`;
+  if (s.device_of) return `${verb} ${s.service || "everything"} on ${s.device_of}'s devices`;
+  const what = s.service || (s.category ? `everything in ${s.category}` : "everything");
+  const where = (s.groups && s.groups.length) ? s.groups.join(" and ") : "every group";
+  return `${verb} ${what} for ${where}`;
+}
+function outcomeDesc(o) {
+  if (!o) return "";
+  if (o.mode === "text") return o.text || "";
+  return (o.picked || []).map(selDesc).join("; ");
+}
+function triggerSummary(a) {
+  const t = a.trigger || {};
+  if (t.mode === "text") return t.text || "(nothing written)";
+  return (t.picked || []).map(trigDesc).join(" · ") || "(nothing picked)";
+}
+function ruleSummary(a) {
+  const r = a.rule || {};
+  if (r.mode === "always") return "always — no condition";
+  if (r.mode === "text") return r.text || "(nothing written)";
+  return exprDesc(r.expr);
 }
 
-function ruleEditor(r) {
-  const box = h("div", { class: "rule-editor" });
+/* ── the view ───────────────────────────────────────────────────────────── */
+function renderAutomations() {
+  const wrap = h("div", {});
+  const meta = store.autoMeta || {};
+
+  if (meta.llm === false)
+    wrap.append(h("div", { class: "banner banner-warn" },
+      h("strong", {}, "No model backend. "),
+      "Written triggers, rules and outcomes cannot be decided — only picked ones run. " +
+      "Set ANTHROPIC_API_KEY, or install the Claude CLI."));
+
+  wrap.append(autoComposer());
+
+  wrap.append(h("div", { class: "section-head" },
+    h("h2", {}, "Rules"),
+    h("span", { class: "hint" },
+      `${store.automations.length} rule${store.automations.length === 1 ? "" : "s"}`)));
+
+  if (store.autoEditing === "new") wrap.append(automationEditor(store.autoEdit, true));
+
+  if (!store.automations.length && store.autoEditing !== "new")
+    wrap.append(h("p", { class: "empty" },
+      "No rules yet — describe one above."));
+  for (const a of store.automations)
+    wrap.append(store.autoEditing === a.id ? automationEditor(store.autoEdit, false)
+                                           : automationCard(a));
+  return wrap;
+}
+
+/* ── describe it ────────────────────────────────────────────────────────── */
+function autoComposer() {
+  const box = h("div", { class: "composer" });
+  box.append(
+    h("h2", {}, "Describe a rule"),
+    h("p", { class: "sub" },
+      "Write what you want in one go. Warden splits it into when to look, what must " +
+      "be true, and what that causes — as a draft for you to check before it is saved."));
+
   const ta = h("textarea", {
-    class: "rule-edit-ta", rows: "5", spellcheck: "false",
-    "aria-label": "Rule text",
-    oninput: (e) => { store.editDraft = e.target.value; },
+    rows: "3", value: store.autoDraft,
+    placeholder: 'e.g. "On school days check at 4pm whether Luke is on track with his ' +
+                 'Atom learning. If he is, switch streaming back on for the kids and the ' +
+                 'TVs; if not, keep it all off."',
+    oninput: (e) => { store.autoDraft = e.target.value; },
   });
-  ta.value = store.editDraft != null ? store.editDraft : r.text;
-  box.append(ta);
-  box.append(h("div", { class: "rule-edit-hint" },
-    "Describe both what to do and when to check — a dynamic rule reads its own " +
-    "cadence from this text and schedules itself."));
-  box.append(h("div", { class: "rule-btns" },
-    h("button", {
-      class: "btn btn-sm btn-primary", type: "button",
-      onclick: async () => {
-        const text = (store.editDraft || "").trim();
-        if (!text) { toast("Rule text can't be empty", "error"); return; }
-        try {
-          const upd = await API.put(`/rules/${r.id}`, { text });
-          mergeRule(upd);
-          store.editing = null; store.editDraft = null;
-          toast("Rule updated — it will be re-judged on its next check", "ok");
-          store.rules = await API.get("/rules");
-          render();
-        } catch (e) { toast("Save failed: " + e.message, "error"); }
-      },
-    }, "Save"),
-    h("button", {
-      class: "btn btn-sm btn-ghost", type: "button",
-      onclick: () => { store.editing = null; store.editDraft = null; render(); },
-    }, "Cancel"),
-  ));
+  const btn = h("button", { class: "btn btn-primary", type: "button" }, "Split it");
+  btn.addEventListener("click", async () => {
+    const text = (store.autoDraft || "").trim();
+    if (!text) return;
+    btn.disabled = true; btn.textContent = "splitting…";
+    try {
+      const res = await API.post("/automations/describe", { text });
+      store.autoEdit = res.automation;
+      store.autoEditing = "new";
+      store.autoTest = {};
+      toast(`Split by the ${res.by === "model" ? "model" : "built-in parser"} — check it`, "ok");
+      render();
+    } catch (e) { toast("Could not split that: " + e.message, "error"); }
+    finally { btn.disabled = false; btn.textContent = "Split it"; }
+  });
+
+  const blank = h("button", { class: "btn btn-sm", type: "button" }, "Start from blank");
+  blank.addEventListener("click", () => {
+    store.autoEdit = {
+      id: "", name: "New rule", enabled: false,
+      trigger: { mode: "picked", picked: [{ kind: "at", at: "20:00" }], guard_text: "" },
+      rule: { mode: "always" },
+      when_true: { mode: "picked", picked: [] },
+      when_false: null, notes: [],
+    };
+    store.autoEditing = "new"; store.autoTest = {}; render();
+  });
+
+  box.append(ta, h("div", { class: "composer-row" }, btn, blank));
   return box;
 }
 
-function mergeRule(upd) {
-  if (!upd || !upd.id) return;
-  const i = store.rules.findIndex((r) => r.id === upd.id);
-  if (i >= 0) store.rules[i] = upd; else store.rules.push(upd);
+/* ── a card ─────────────────────────────────────────────────────────────── */
+function decisionLine(label, text, cls) {
+  return h("div", { class: "auto-dec " + (cls || "") },
+    h("span", { class: "auto-dec-k" }, label), h("span", {}, text));
 }
-async function runRule(r) {
-  const dyn = !!(r.compiled && r.compiled.dynamic);
+
+function automationCard(a) {
+  const card = h("div", { class: "rule auto-card" + (a.enabled ? "" : " is-off") });
+
+  card.append(h("div", { class: "auto-head" },
+    h("div", { class: "auto-name" }, a.name || a.id),
+    h("span", { class: "chip chip-quiet" },
+      a.hold_policy === "reset" ? "resets manual holds" : "respects manual holds"),
+    a.uses_model ? h("span", { class: "chip chip-quiet" }, "uses the model") : null));
+
+  const plan = a.plan || null;
+  card.append(h("div", { class: "auto-part" },
+    h("span", { class: "auto-part-k" }, "WHEN"),
+    h("div", {},
+      h("div", { class: "auto-part-v" }, triggerSummary(a)),
+      (a.trigger && (a.trigger.guard_text || a.trigger.guard))
+        ? h("div", { class: "auto-sub" },
+            "only if: " + (a.trigger.guard_text || exprDesc(a.trigger.guard)))
+        : null,
+      plan ? decisionLine("next",
+        (plan.next_at ? whenAbs(plan.next_at) : "no time set") +
+        (plan.watch && plan.watch.length
+          ? ` · watching ${plan.watch.length} fact${plan.watch.length === 1 ? "" : "s"}` : "") +
+        (plan.why ? ` — ${plan.why}` : "")) : null,
+      plan && plan.note ? decisionLine("note", plan.note, "warn") : null)));
+
+  const v = a.verdict || null;
+  card.append(h("div", { class: "auto-part" },
+    h("span", { class: "auto-part-k" }, "IF"),
+    h("div", {},
+      h("div", { class: "auto-part-v" }, ruleSummary(a)),
+      v ? decisionLine(
+        v.value === true ? "TRUE" : (v.value === false ? "FALSE" : "UNDECIDED"),
+        (v.explanation || "") +
+          (v.by === "cache" ? " (re-used — the facts had not moved)" : ""),
+        v.value === null ? "warn" : "") : null,
+      v && v.missing && v.missing.length
+        ? decisionLine("missing", v.missing.join(", "), "warn") : null)));
+
+  card.append(h("div", { class: "auto-part" },
+    h("span", { class: "auto-part-k" }, "THEN"),
+    h("div", { class: "auto-part-v" }, outcomeDesc(a.when_true) || "(nothing)")));
+  if (a.when_false)
+    card.append(h("div", { class: "auto-part" },
+      h("span", { class: "auto-part-k" }, "ELSE"),
+      h("div", { class: "auto-part-v" }, outcomeDesc(a.when_false) || "(nothing)")));
+
+  if (a.last_status)
+    card.append(decisionLine("last",
+      `${a.last_status} — ${a.last_detail || ""} (${timeAgo(a.last_evaluated_at)})`,
+      ["error", "unresolved", "refused"].includes(a.last_status) ? "warn" : ""));
+
+  for (const n of (a.notes || []))
+    card.append(h("div", { class: "auto-note" }, "⚠︎ ", n));
+
+  const res = (store.autoTest || {})[a.id];
+  if (res) card.append(testResult(res));
+
+  const ctl = h("div", { class: "rule-ctl" });
+  ctl.append(toggle({
+    checked: a.enabled, label: `Enable automation: ${a.name || a.id}`,
+    onchange: async () => {
+      try {
+        mergeAutomation(await API.post(`/automations/${a.id}/toggle`));
+        render();
+      } catch (e) { toast("Toggle failed: " + e.message, "error"); }
+    },
+  }));
+  ctl.append(h("div", { class: "rule-btns" },
+    h("button", { class: "btn btn-sm", type: "button", "data-run": "",
+      onclick: (e) => testAutomation(a, "all", e.target) }, "Test"),
+    h("button", { class: "btn btn-sm", type: "button", "data-run": "",
+      onclick: (e) => runAutomation(a, e.target) },
+      "▶ Run now"),
+    h("button", { class: "btn btn-sm", type: "button",
+      onclick: () => editAutomation(a) }, icon("edit", 13), "Edit"),
+    h("button", { class: "btn btn-sm btn-danger", type: "button",
+      onclick: () => deleteAutomation(a) }, "Delete"),
+  ));
+  card.append(ctl);
+  return card;
+}
+
+/* ── test / run ─────────────────────────────────────────────────────────── */
+function verdictBlock(v) {
+  return h("pre", { class: "auto-tree" },
+    (v.value === null || v.value === undefined ? "UNDECIDED"
+      : (v.value ? "TRUE" : "FALSE")) + "\n" + (v.explanation || ""));
+}
+
+function testResult(res) {
+  const box = h("div", { class: "auto-test" });
+  if (!res) return box;
+  if (res.error) { box.append(h("div", { class: "auto-note" }, "⚠︎ ", res.error)); return box; }
+
+  if (res.part === "all" && res.evaluation) {
+    const ev = res.evaluation;
+    box.append(h("div", { class: "auto-test-h" }, `Test: ${ev.status}`));
+    if (ev.detail) box.append(h("div", {}, ev.detail));
+    if (ev.guard)
+      box.append(decisionLine("guard",
+        (ev.guard.value === true ? "pass" : ev.guard.value === false ? "stop" : "undecided") +
+        " — " + (ev.guard.explanation || "")));
+    if (ev.verdict) box.append(verdictBlock(ev.verdict));
+    for (const r of (ev.results || []))
+      box.append(h("div", { class: "auto-act " + r.status }, `${r.status}: ${r.detail}`));
+    return box;
+  }
+  if (res.part === "trigger") {
+    const p = res.plan || {};
+    box.append(h("div", { class: "auto-test-h" }, "Trigger"));
+    box.append(h("div", {}, p.next_at ? `next look ${whenAbs(p.next_at)}` : "no time set"));
+    if (p.why) box.append(h("div", { class: "auto-sub" }, p.why));
+    if (p.note) box.append(h("div", { class: "auto-note" }, "⚠︎ ", p.note));
+    box.append(h("div", { class: "auto-sub" },
+      "watching: " + ((res.watch_resolved || []).join(", ") || "nothing")));
+    if (res.guard)
+      box.append(decisionLine("guard",
+        (res.guard.value === true ? "pass" : res.guard.value === false ? "stop" : "undecided") +
+        " — " + (res.guard.explanation || "")));
+    return box;
+  }
+  if (res.part === "rule" || res.part === "guard") {
+    const v = res.verdict || res.guard;
+    box.append(h("div", { class: "auto-test-h" }, res.part === "rule" ? "Rule" : "Guard"));
+    if (!v) { box.append(h("div", {}, "no guard set")); return box; }
+    box.append(verdictBlock(v));
+    if (v.facts_used && v.facts_used.length)
+      box.append(h("div", { class: "auto-sub" }, "facts used: " + v.facts_used.join(", ")));
+    if (v.missing && v.missing.length)
+      box.append(h("div", { class: "auto-note" }, "⚠︎ missing: " + v.missing.join(", ")));
+    for (const s of (res.stale || []))
+      box.append(h("div", { class: "auto-note" }, `⚠︎ ${s.source} is not live: ${s.why}`));
+    return box;
+  }
+  if (res.part === "outcome") {
+    box.append(h("div", { class: "auto-test-h" }, `Outcome (${res.branch})`));
+    if (res.empty) { box.append(h("div", {}, res.detail)); return box; }
+    const r = res.resolution || {};
+    if (r.error) { box.append(h("div", { class: "auto-note" }, "⚠︎ ", r.error)); return box; }
+    if (r.reason) box.append(h("div", { class: "auto-sub" }, r.reason));
+    if (!(res.results || []).length) box.append(h("div", {}, "nothing to do"));
+    for (const x of (res.results || []))
+      box.append(h("div", { class: "auto-act " + x.status },
+        (x.status === "would" ? "would: " : "already: ") + x.detail));
+    return box;
+  }
+  box.append(h("pre", { class: "auto-tree" }, JSON.stringify(res, null, 2)));
+  return box;
+}
+
+async function testAutomation(a, part, btn, branch) {
+  if (btn) btn.disabled = true;
+  const key = a.id || "new";
   try {
-    if (dyn) toast("Evaluating with AI…", "ok");
-    const res = await API.post(`/rules/${r.id}/run`, { dry: false });
-    if (dyn) {
-      // evaluator response: {condition_met, reason/detail, applied:[...]}
-      const applied = (res && res.applied) ? res.applied : [];
-      const msg = (res && (res.reason || res.detail)) || "evaluated";
-      toast((applied.length ? `Applied ${applied.join(", ")} — ` : "No change — ") + msg,
-        (res && res.ok !== false) ? "ok" : "error");
-    } else {
-      const acts = (res && res.actions) ? res.actions.length : 0;
-      toast(`${(res && res.ok) ? "Ran" : "Ran (issue)"}: ${r.text} — ${acts} action${acts === 1 ? "" : "s"}`,
-        (res && res.ok) ? "ok" : "error");
-    }
-    store.rules = await API.get("/rules");     // refresh last decision/fired
+    const res = await API.post("/automations/test",
+      { automation: a, part, branch: branch || "when_true" });
+    store.autoTest = { ...(store.autoTest || {}), [key]: res, [part]: res };
+  } catch (e) {
+    const err = { error: e.message };
+    store.autoTest = { ...(store.autoTest || {}), [key]: err, [part]: err };
+  } finally {
+    if (btn) btn.disabled = false;
+    render();
+  }
+}
+
+async function runAutomation(a, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const res = await API.post(`/automations/${a.id}/run`, {});
+    const ev = res.evaluation || {};
+    toast(`${res.applied ? "Acted" : "Decided"}: ${ev.status}`,
+          ev.status === "error" ? "error" : "ok");
+    store.autoTest = { ...(store.autoTest || {}), [a.id]: { part: "all", evaluation: ev } };
+    if (res.automation) mergeAutomation(res.automation);
     render();
   } catch (e) { toast("Run failed: " + e.message, "error"); }
+  finally { if (btn) btn.disabled = false; }
 }
-async function deleteRule(r) {
-  if (!confirm(`Delete rule?\n\n${r.text}`)) return;
+
+async function deleteAutomation(a) {
+  if (!confirm(`Delete rule?\n\n${a.name || a.id}`)) return;
   try {
-    await API.del(`/rules/${r.id}`);
-    store.rules = store.rules.filter((x) => x.id !== r.id);
-    toast("Rule deleted", "ok"); render();
+    await API.del(`/automations/${a.id}`);
+    store.automations = store.automations.filter((x) => x.id !== a.id);
+    toast("Deleted", "ok"); render();
   } catch (e) { toast("Delete failed: " + e.message, "error"); }
+}
+
+function mergeAutomation(upd) {
+  const i = store.automations.findIndex((x) => x.id === upd.id);
+  if (i >= 0) store.automations[i] = upd; else store.automations.push(upd);
+}
+
+function editAutomation(a) {
+  if (store.autoEditing === a.id) {
+    store.autoEditing = null; store.autoEdit = null; render(); return;
+  }
+  store.autoEditing = a.id;
+  store.autoEdit = JSON.parse(JSON.stringify(a));
+  store.autoTest = {};
+  render();
+}
+
+/* ── the builder ────────────────────────────────────────────────────────── */
+const EMPTY_CAT = { facts: [], groups: [], services: [], categories: [], devices: [],
+                    subjects: [], host_services: [], trigger_kinds: [],
+                    selector_scopes: [], comparators: {} };
+function cat() { return store.autoCatalog || EMPTY_CAT; }
+
+function sel(value, options, onchange, attrs) {
+  const node = h("select", { ...(attrs || {}), onchange: (e) => onchange(e.target.value) });
+  for (const o of options) {
+    const val = typeof o === "string" ? o : o.value;
+    const label = typeof o === "string" ? o : o.label;
+    node.append(h("option", { value: val, selected: String(val) === String(value) }, label));
+  }
+  return node;
+}
+function txt(value, oninput, attrs) {
+  return h("input", { type: "text", value: value == null ? "" : value, ...(attrs || {}),
+                      oninput: (e) => oninput(e.target.value) });
+}
+function panel(title, hint, ...kids) {
+  return h("div", { class: "auto-panel" },
+    h("div", { class: "auto-panel-h" }, h("h3", {}, title),
+      hint ? h("span", { class: "hint" }, hint) : null),
+    ...kids);
+}
+function rowBtn(label, onclick, cls) {
+  return h("button", { class: "btn btn-sm " + (cls || ""), type: "button", onclick }, label);
+}
+function checkRow(items, isOn, onToggle) {
+  const box = h("span", { class: "auto-days" });
+  for (const it of items) {
+    const on = isOn(it.value);
+    box.append(h("label", { class: "auto-day" + (on ? " is-on" : "") },
+      h("input", { type: "checkbox", checked: on, onchange: () => onToggle(it.value) }),
+      it.label));
+  }
+  return box;
+}
+function dayPicker(days, onchange) {
+  return checkRow(DAY_NAMES.map((n, i) => ({ value: i, label: n })),
+    (i) => (days || []).includes(i),
+    (i) => {
+      const next = new Set(days || []);
+      next.has(i) ? next.delete(i) : next.add(i);
+      onchange([...next].sort((x, y) => x - y));
+    });
+}
+function modeSwitch(current, options, onchange) {
+  const box = h("div", { class: "auto-modes" });
+  for (const o of options)
+    box.append(h("button", {
+      class: "auto-mode" + (current === o ? " is-on" : ""), type: "button",
+      onclick: () => onchange(o),
+    }, o === "text" ? "write it" : o === "picked" ? "pick it" : o));
+  return box;
+}
+
+function automationEditor(a, isNew) {
+  if (!a) return h("div", {});
+  const box = h("div", { class: "auto-editor" });
+  const touch = () => render();
+
+  box.append(h("div", { class: "auto-editor-h" },
+    txt(a.name, (v) => { a.name = v; },
+        { class: "auto-name-input", placeholder: "a short name" }),
+    h("label", { class: "auto-inline" },
+      h("input", { type: "checkbox", checked: !!a.enabled,
+        onchange: (e) => { a.enabled = e.target.checked; } }), " enabled")));
+
+  if (a.origin_text)
+    box.append(h("div", { class: "auto-origin" }, "from: ", h("em", {}, a.origin_text)));
+  for (const n of (a.notes || []))
+    box.append(h("div", { class: "auto-note" }, "⚠︎ ", n));
+
+  /* WHEN */
+  const t = a.trigger || (a.trigger = { mode: "picked", picked: [], guard_text: "" });
+  const whenPanel = panel("WHEN — the trigger", "when to look; it never decides anything",
+    modeSwitch(t.mode, ["picked", "text"], (m) => { t.mode = m; touch(); }));
+  if (t.mode === "text") {
+    whenPanel.append(h("textarea", { rows: "3", value: t.text || "",
+      placeholder: 'e.g. "On school days first look at 4pm, then hourly until 7pm. On other days start at 8am."',
+      oninput: (e) => { t.text = e.target.value; } }));
+    whenPanel.append(h("p", { class: "hint" },
+      "The planner reads this at each firing and returns the next moment to look, plus " +
+      "the facts that should wake it sooner."));
+  } else {
+    (t.picked || []).forEach((_, i) => whenPanel.append(triggerRow(t, i, touch)));
+    whenPanel.append(rowBtn("+ trigger", () => {
+      (t.picked = t.picked || []).push({ kind: "at", at: "20:00" }); touch();
+    }));
+  }
+  whenPanel.append(h("div", { class: "auto-guard" },
+    h("label", {}, "Only if (guard) — stops the look entirely, which is not the same as the rule answering no"),
+    txt(t.guard_text, (v) => { t.guard_text = v; },
+        { placeholder: 'e.g. "it is a school day" — leave blank for none' })));
+  whenPanel.append(h("div", { class: "auto-panel-ctl" },
+    rowBtn("Test trigger", (e) => testAutomation(a, "trigger", e.target))));
+  if ((store.autoTest || {}).trigger) whenPanel.append(testResult(store.autoTest.trigger));
+  box.append(whenPanel);
+
+  /* IF */
+  const r = a.rule || (a.rule = { mode: "always" });
+  const ifPanel = panel("IF — the rule",
+    "true, false, or undecided; undecided never acts",
+    modeSwitch(r.mode, ["always", "text", "picked"], (m) => {
+      r.mode = m;
+      if (m === "picked" && !r.expr) r.expr = { kind: "all", of: [] };
+      touch();
+    }));
+  if (r.mode === "text") {
+    ifPanel.append(h("textarea", { rows: "4", value: r.text || "",
+      placeholder: 'e.g. "Luke is on track: a seventh of this week’s island target by the end of Monday, two sevenths by Tuesday, and so on."',
+      oninput: (e) => { r.text = e.target.value; } }));
+  } else if (r.mode === "picked") {
+    if (r.expr && r.expr.kind !== "all" && r.expr.kind !== "any")
+      r.expr = { kind: "all", of: [r.expr] };
+    const g = r.expr;
+    ifPanel.append(h("div", { class: "auto-row" },
+      sel(g.kind, [{ value: "all", label: "all of these" },
+                   { value: "any", label: "any of these" }],
+          (v) => { g.kind = v; touch(); })));
+    (g.of || []).forEach((_, i) => ifPanel.append(leafRow(g, i, touch)));
+    ifPanel.append(rowBtn("+ condition", () => {
+      (g.of = g.of || []).push({ kind: "fact", fact: (cat().facts[0] || {}).key || "",
+                                 op: "is", value: null });
+      touch();
+    }));
+  } else {
+    ifPanel.append(h("p", { class: "hint" },
+      "No condition — whatever the trigger fires, the THEN outcome runs."));
+  }
+  if (r.mode !== "always") {
+    ifPanel.append(h("div", { class: "auto-panel-ctl" },
+      rowBtn("Test rule", (e) => testAutomation(a, "rule", e.target))));
+    if ((store.autoTest || {}).rule) ifPanel.append(testResult(store.autoTest.rule));
+  }
+  box.append(ifPanel);
+
+  /* THEN / OTHERWISE */
+  box.append(outcomePanel(a, "when_true", "THEN — when the rule is true", touch));
+  box.append(outcomePanel(a, "when_false", "OTHERWISE — when it is false", touch));
+
+  box.append(h("div", { class: "auto-row auto-holds" },
+    h("label", {}, "Manual holds: "),
+    sel(a.holds || "", [
+      { value: "", label: `default for this trigger (${a.hold_policy || "respect"})` },
+      { value: "reset", label: "reset them — this write IS the daily reset" },
+      { value: "respect", label: "respect them — leave a hand-set switch alone" },
+    ], (v) => { a.holds = v || null; })));
+
+  const saveBtn = h("button", { class: "btn btn-primary", type: "button" }, "Save");
+  saveBtn.addEventListener("click", async () => {
+    saveBtn.disabled = true;
+    try {
+      const payload = JSON.parse(JSON.stringify(a));
+      if (isNew) {
+        delete payload.id;
+        await API.post("/automations", { automation: payload });
+      } else {
+        await API.put(`/automations/${a.id}`, { automation: payload });
+      }
+      store.autoEditing = null; store.autoEdit = null; store.autoTest = {};
+      toast("Saved", "ok");
+      await loadView("rules");
+    } catch (e) { toast("Save failed: " + e.message, "error"); saveBtn.disabled = false; }
+  });
+  box.append(h("div", { class: "auto-panel-ctl auto-save" },
+    saveBtn,
+    rowBtn("Test the whole thing", (e) => testAutomation(a, "all", e.target)),
+    rowBtn("Cancel", () => {
+      store.autoEditing = null; store.autoEdit = null; render();
+    })));
+  if ((store.autoTest || {}).all) box.append(testResult(store.autoTest.all));
+  return box;
+}
+
+function defaultTrigger(kind) {
+  if (kind === "at") return { kind: "at", at: "20:00" };
+  if (kind === "cron") return { kind: "cron", cron: "0 20 * * *" };
+  if (kind === "every") return { kind: "every", minutes: 60, after: "16:00", before: "19:00" };
+  if (kind === "on_fact") return { kind: "on_fact", fact: "*" };
+  return { kind: "manual" };
+}
+
+function triggerRow(t, i, touch) {
+  const row = t.picked[i];
+  const box = h("div", { class: "auto-row" });
+  const kinds = (cat().trigger_kinds || []).length
+    ? cat().trigger_kinds.map((k) => ({ value: k.kind, label: k.label }))
+    : ["at", "every", "on_fact", "cron", "manual"];
+  box.append(sel(row.kind, kinds, (v) => { t.picked[i] = defaultTrigger(v); touch(); }));
+  if (row.kind === "at") {
+    box.append(h("input", { type: "time", value: row.at || "20:00",
+      oninput: (e) => { row.at = e.target.value; } }));
+    box.append(dayPicker(row.days, (d) => { row.days = d.length ? d : null; touch(); }));
+  } else if (row.kind === "cron") {
+    box.append(txt(row.cron, (v) => { row.cron = v; }, { placeholder: "0 20 * * *" }));
+  } else if (row.kind === "every") {
+    box.append(h("input", { type: "number", min: "1", class: "auto-num",
+      value: row.minutes || 60,
+      oninput: (e) => { row.minutes = parseInt(e.target.value, 10) || 60; } }));
+    box.append(h("span", { class: "hint" }, "min, between"));
+    box.append(h("input", { type: "time", value: row.after || "",
+      oninput: (e) => { row.after = e.target.value || null; } }));
+    box.append(h("input", { type: "time", value: row.before || "",
+      oninput: (e) => { row.before = e.target.value || null; } }));
+    box.append(dayPicker(row.days, (d) => { row.days = d.length ? d : null; touch(); }));
+  } else if (row.kind === "on_fact") {
+    box.append(sel(row.fact,
+      [{ value: "*", label: "anything the rule reads" },
+       ...cat().facts.map((f) => ({ value: f.key, label: f.key }))],
+      (v) => { row.fact = v; touch(); }, { class: "auto-wide" }));
+  }
+  box.append(h("span", { class: "tabs-spacer" }));
+  box.append(rowBtn("×", () => { t.picked.splice(i, 1); touch(); }, "btn-danger"));
+  return box;
+}
+
+function leafRow(g, i, touch) {
+  const leaf = g.of[i];
+  const box = h("div", { class: "auto-row" });
+  box.append(sel(leaf.kind, [
+    { value: "fact", label: "a fact" },
+    { value: "time", label: "time of day" },
+    { value: "weekday", label: "day of week" },
+  ], (v) => {
+    g.of[i] = v === "fact"
+      ? { kind: "fact", fact: (cat().facts[0] || {}).key || "", op: "is", value: null }
+      : v === "time" ? { kind: "time", after: "16:00", before: "19:00" }
+      : { kind: "weekday", days: [0, 1, 2, 3, 4] };
+    touch();
+  }));
+  if (leaf.kind === "fact") {
+    const known = cat().facts.find((f) => f.key === leaf.fact);
+    box.append(sel(leaf.fact, cat().facts.map((f) => ({ value: f.key, label: f.key })),
+      (v) => { leaf.fact = v; touch(); }, { class: "auto-wide" }));
+    const ops = (known && known.comparators) || (cat().comparators || {}).any || ["is"];
+    box.append(sel(leaf.op, ops.map((o) => ({ value: o, label: opLabel(o) })),
+      (v) => { leaf.op = v; touch(); }));
+    if (!["is", "is_not", "present", "missing"].includes(leaf.op))
+      box.append(txt(leaf.value == null ? "" : leaf.value, (v) => {
+        const n = Number(v);
+        leaf.value = (v !== "" && !isNaN(n)) ? n : v;
+      }, { class: "auto-num", placeholder: "value" }));
+    if (known && known.known)
+      box.append(h("span", { class: "hint" }, `now: ${JSON.stringify(known.value)}`));
+  } else if (leaf.kind === "time") {
+    box.append(h("span", { class: "hint" }, "after"));
+    box.append(h("input", { type: "time", value: leaf.after || "",
+      oninput: (e) => { leaf.after = e.target.value || null; } }));
+    box.append(h("span", { class: "hint" }, "before"));
+    box.append(h("input", { type: "time", value: leaf.before || "",
+      oninput: (e) => { leaf.before = e.target.value || null; } }));
+  } else {
+    box.append(dayPicker(leaf.days, (d) => { leaf.days = d; touch(); }));
+  }
+  box.append(h("span", { class: "tabs-spacer" }));
+  box.append(rowBtn("×", () => { g.of.splice(i, 1); touch(); }, "btn-danger"));
+  return box;
+}
+
+function outcomePanel(a, key, title, touch) {
+  const p = panel(title, key === "when_false" ? "optional — leave it off to do nothing" : "");
+  const o = a[key];
+  if (!o) {
+    p.append(rowBtn("+ add an outcome", () => {
+      a[key] = { mode: "picked", picked: [] }; touch();
+    }));
+    return p;
+  }
+  p.append(modeSwitch(o.mode, ["picked", "text"], (m) => { o.mode = m; touch(); }));
+  if (o.mode === "text") {
+    p.append(h("textarea", { rows: "2", value: o.text || "",
+      placeholder: 'e.g. "Switch everything back on for the kids group and the TVs"',
+      oninput: (e) => { o.text = e.target.value; } }));
+    p.append(h("p", { class: "hint" },
+      "Read afresh at every firing, after the answer is known. Nothing is frozen now."));
+  } else {
+    (o.picked || []).forEach((_, i) => p.append(selectorRow(o, i, touch)));
+    p.append(rowBtn("+ action", () => {
+      (o.picked = o.picked || []).push({
+        kind: "set", state: "blocked",
+        groups: [cat().groups[0]].filter(Boolean),
+      });
+      touch();
+    }));
+  }
+  p.append(h("div", { class: "auto-panel-ctl" },
+    rowBtn("Test outcome", (e) => testAutomation(a, "outcome", e.target, key)),
+    rowBtn("remove", () => { a[key] = null; touch(); }, "btn-danger")));
+  if ((store.autoTest || {}).outcome) p.append(testResult(store.autoTest.outcome));
+  return p;
+}
+
+function selectorRow(o, i, touch) {
+  const s = o.picked[i];
+  const box = h("div", { class: "auto-row" });
+  if (s.kind !== "set") {
+    box.append(h("span", { class: "chip" }, selDesc(s)),
+      h("span", { class: "hint" }, "a fixed action"),
+      h("span", { class: "tabs-spacer" }),
+      rowBtn("×", () => { o.picked.splice(i, 1); touch(); }, "btn-danger"));
+    return box;
+  }
+  const scope = s.client ? "client" : s.device_of ? "device_of"
+              : s.category ? "category" : s.service ? "service" : "groups";
+  box.append(sel(s.state, [{ value: "blocked", label: "block" },
+                           { value: "allowed", label: "allow" }],
+    (v) => { s.state = v; }));
+  const scopes = (cat().selector_scopes || []).length
+    ? cat().selector_scopes.map((x) => ({ value: x.scope, label: x.label }))
+    : ["groups", "service", "category", "client", "device_of"];
+  box.append(sel(scope, scopes, (v) => {
+    delete s.service; delete s.category; delete s.client; delete s.device_of;
+    if (v === "service") s.service = (cat().services[0] || {}).id;
+    if (v === "category") s.category = cat().categories[0];
+    if (v === "client") s.client = (cat().devices[0] || {}).name;
+    if (v === "device_of") s.device_of = (cat().subjects[0] || {}).id;
+    if (v === "client" || v === "device_of") delete s.groups;
+    else s.groups = s.groups || [];
+    touch();
+  }));
+  if (scope === "service")
+    box.append(sel(s.service, cat().services.map((x) => ({ value: x.id, label: x.name })),
+      (v) => { s.service = v; }));
+  if (scope === "category")
+    box.append(sel(s.category, cat().categories, (v) => { s.category = v; }));
+  if (scope === "client")
+    box.append(sel(s.client, cat().devices.map((d) => ({ value: d.name, label: d.name })),
+      (v) => { s.client = v; }));
+  if (scope === "device_of") {
+    box.append(sel(s.device_of, cat().subjects.map((x) => ({ value: x.id, label: x.name })),
+      (v) => { s.device_of = v; }));
+    box.append(sel(s.service || "",
+      [{ value: "", label: "every service" },
+       ...cat().services.map((x) => ({ value: x.id, label: x.name }))],
+      (v) => { if (v) s.service = v; else delete s.service; touch(); }));
+  }
+  if (["groups", "service", "category"].includes(scope))
+    box.append(checkRow(cat().groups.map((g) => ({ value: g, label: g })),
+      (g) => (s.groups || []).includes(g),
+      (g) => {
+        const next = new Set(s.groups || []);
+        next.has(g) ? next.delete(g) : next.add(g);
+        s.groups = [...next]; touch();
+      }));
+  box.append(h("span", { class: "tabs-spacer" }));
+  box.append(rowBtn("×", () => { o.picked.splice(i, 1); touch(); }, "btn-danger"));
+  return box;
 }
 
 // -- Sources -----------------------------------------------------------------
@@ -1636,9 +2160,11 @@ function sourceCard(s) {
     h("div", { style: "display:flex;gap:8px" },
       h("button", { class: "btn btn-sm btn-primary", type: "button",
         title: "Fetch from the live site (falls back to fixtures if no session)",
+        "data-run": "",
         onclick: (e) => runSource(key, e.target, true) }, "Run live"),
       h("button", { class: "btn btn-sm", type: "button",
         title: "Run against bundled fixtures (offline demo)",
+        "data-run": "",
         onclick: (e) => runSource(key, e.target, false) }, "Fixtures"),
     ),
   ));
@@ -1819,113 +2345,607 @@ async function emitSignal(key, value) {
   } catch (e) { toast("Emit failed: " + e.message, "error"); }
 }
 
-// -- Devices (per-device overrides) ------------------------------------------
+// -- Devices -------------------------------------------------------------------
+// Who is where, one service at a time. Managed devices with each of their switches
+// (unblock ONE service on ONE device until the 8pm reset, or for 2 hours); what each
+// device IS (MAC, hostname) and any warning that it isn't where AdGuard thinks; and
+// everything else on the network, to sort. Parents only on the server — it lists
+// which devices get round the blocks.
 
-/** "1h 20m left" / "expired" — how long an override has to run. */
-function overrideLeft(o) {
-  if (!o) return "";
-  if (!o.expires_at) return "until cancelled";
-  const ms = new Date(o.expires_at).getTime() - Date.now();
-  if (isNaN(ms)) return "";
-  if (ms <= 0) return "expiring…";
-  const mins = Math.round(ms / 60000);
-  if (mins < 60) return `${mins}m left`;
-  return `${Math.floor(mins / 60)}h ${mins % 60}m left`;
+function svcName(id) {
+  const s = ((store.config || {}).services || []).find((x) => x.id === id);
+  return (s && s.name) || id;
 }
 
-async function doUnblock(name, duration) {
+function untilText(u) {
+  if (!u) return "";
+  if (u.until === "2h") {
+    const ms = new Date(u.expires_at).getTime() - Date.now();
+    if (isNaN(ms)) return "for 2 hours";
+    if (ms <= 0) return "ending…";
+    const mins = Math.round(ms / 60000);
+    return mins < 60 ? `${mins}m left` : `${Math.floor(mins / 60)}h ${mins % 60}m left`;
+  }
+  return "until the 8pm reset";
+}
+
+async function devicesCall(name, fn, ok) {
   store.busyDevice = name; render();
-  try {
-    await API.post("/devices/unblock", { client: name, duration });
-    toast(`${name} unblocked (${duration === "forever" ? "until cancelled" : duration})`, "ok");
-  } catch (e) { toast(`Unblock failed: ${e.message}`, "error"); }
+  try { await fn(); if (ok) toast(ok, "ok"); }
+  catch (e) { toast(e.message, "error"); }
   finally { store.busyDevice = null; await loadView("devices"); }
 }
 
-async function doCancelOverride(name) {
-  store.busyDevice = name; render();
-  try {
-    await API.del("/devices/override", { client: name, duration: "2h" });
-    toast(`${name} re-blocked`, "ok");
-  } catch (e) { toast(`Could not re-block: ${e.message}`, "error"); }
-  finally { store.busyDevice = null; await loadView("devices"); }
-}
+const doUnblock = (client, services, until) => devicesCall(client,
+  () => API.post("/devices/unblock", { client, services, until }),
+  `${services.length ? services.map(svcName).join(", ") : "Everything"} on ${client}: unblocked ${until === "2h" ? "for 2 hours" : "until the 8pm reset"}`);
+const doReblock = (client, services) => devicesCall(client,
+  () => API.del("/devices/unblock", { client, services }),
+  `${client}: back in line with its group`);
 
 function renderDevices() {
   const wrap = h("div", {});
   wrap.append(h("div", { class: "section-head" },
     h("h2", {}, "Devices"),
-    h("span", { class: "hint" }, "everything AdGuard knows about — unblock one without touching its group")));
+    h("span", { class: "hint" }, "who is where — and one service at a time")));
+  const P = store.devicesPage;
+  if (!P) return wrap.append(loading()), wrap;
 
-  const devices = store.devices || [];
-  if (!devices.length) return wrap.append(loading()), wrap;
+  wrap.append(watchLine(P.watch || {}));
+  for (const i of (P.issues || [])) wrap.append(issueCard(i));
 
+  const devices = P.devices || [];
   const managed = devices.filter((d) => d.group);
-  const others = devices.filter((d) => !d.group);
-
   const list = h("div", { class: "device-list" });
-  for (const d of managed) list.append(deviceRow(d));
+  for (const d of managed) list.append(deviceCard(d, P));
+  if (!managed.length) list.append(h("p", { class: "empty" }, "No managed devices."));
   wrap.append(list);
 
+  if ((P.moves || []).length) {
+    wrap.append(h("div", { class: "section-head section-head-sub" }, h("h3", {}, "Recent moves")));
+    wrap.append(h("div", { class: "device-list" }, ...P.moves.map((m) => h("div", { class: "device-row" },
+      h("div", { class: "device-main" },
+        h("div", { class: "device-name" }, m.device),
+        h("div", { class: "device-meta" }, `${(m.from || []).join(", ") || "—"} → ${(m.to || []).join(", ")} · ${timeAgo(m.at)}`))))));
+  }
+
+  const unknown = P.unknown || [];
+  wrap.append(h("div", { class: "section-head section-head-sub" },
+    h("h3", {}, `To sort (${unknown.length})`),
+    h("span", { class: "hint" }, "on the network, unknown to AdGuard — open until you sort them")));
+  const us = h("div", { class: "device-list" });
+  for (const u of unknown) us.append(unknownRow(u));
+  if (!unknown.length) us.append(h("p", { class: "empty" }, "Nothing to sort."));
+  wrap.append(us);
+
+  const others = devices.filter((d) => !d.group);
   if (others.length) {
     wrap.append(h("div", { class: "section-head section-head-sub" },
-      h("h3", {}, "Not managed by Warden"),
-      h("span", { class: "hint" }, "no group matched — tag it in AdGuard to bring it under control")));
-    const rest = h("div", { class: "device-list" });
-    for (const d of others) rest.append(deviceRow(d));
-    wrap.append(rest);
+      h("h3", {}, "Known to AdGuard, not managed"),
+      h("span", { class: "hint" }, "Warden doesn't block or allow these")));
+    wrap.append(h("div", { class: "device-list" }, ...others.map(knownRow)));
+  }
+  if ((P.ignored || []).length) {
+    wrap.append(h("div", { class: "section-head section-head-sub" }, h("h3", {}, "Left alone")));
+    wrap.append(h("div", { class: "device-list" }, ...P.ignored.map((u) => h("div", { class: "device-row" },
+      h("div", { class: "device-main" },
+        h("div", { class: "device-name" }, u.hostname || u.looks_like || u.ip),
+        h("div", { class: "device-meta" }, [u.ip, u.mac, (u.ignored || {}).note].filter(Boolean).join("  ·  "))),
+      h("span", {}),
+      h("div", { class: "device-actions" }, h("button", { class: "btn btn-sm btn-ghost", type: "button",
+        onclick: () => devicesCall(u.ip, () => API.del("/devices/ignore", { key: u.key }), "Back on the to-sort list") }, "Undo"))))));
   }
   return wrap;
 }
 
-function deviceRow(d) {
+function watchLine(w) {
+  const l = w.leases || {};
+  let text, cls;
+  if (w.following) { text = `Following devices by MAC — ${l.server || "DHCP"} leases from pfSense, ${l.count} read ${timeAgo(l.at)}`; cls = "badge-ok"; }
+  else if (l.configured && l.error) { text = `Not following by MAC yet — can't read pfSense's leases: ${l.error}`; cls = "badge-warn"; }
+  else if (l.configured) { text = "Not following by MAC yet — waiting for the first read of pfSense's leases"; cls = "badge-muted"; }
+  else { text = "Not following by MAC — no DHCP server set (network.leases_host). Warnings only."; cls = "badge-muted"; }
+  return h("div", { class: "watch-line" },
+    h("span", { class: "badge " + cls }, w.following ? "following" : "warnings only"),
+    h("span", { class: "watch-text" }, text),
+    h("button", { class: "btn btn-sm btn-ghost", type: "button",
+      onclick: () => devicesCall("", () => API.post("/devices/watch"), "Looked again") }, "Look now"));
+}
+
+function issueCard(i) {
+  const card = h("div", { class: "card issue-card issue-" + (i.severity || "warn") },
+    h("div", { class: "issue-text" }, i.text));
+  if ((i.move_to || []).length) {
+    const ip = i.move_to[0];
+    card.append(h("div", { class: "device-actions" }, h("button", {
+      class: "btn btn-sm btn-primary", type: "button", disabled: store.busyDevice === i.device,
+      onclick: () => {
+        if (i.move_holder && !confirm(`${ip} is ${i.move_holder}'s address in AdGuard. Move it to ${i.device} anyway?`)) return;
+        devicesCall(i.device, () => API.post("/devices/move", { client: i.device, ip }), `${i.device} → ${ip}`);
+      },
+    }, `It's at ${ip} — move it`)));
+  }
+  return card;
+}
+
+function deviceCard(d, P) {
   const busy = store.busyDevice === d.name;
-  const ov = d.override;
-  const blockedCount = (d.managed_blocked || []).length;
-  const total = d.managed_total || 0;
-
-  // status line: an active override wins, else how much of the group is applied
-  let statusCls = "badge-muted", statusText = "not managed";
-  if (ov) { statusCls = "badge-warn"; statusText = "unblocked · " + overrideLeft(ov); }
-  else if (d.group && total && blockedCount === total) { statusCls = "badge-ok"; statusText = "all blocked"; }
-  else if (d.group && blockedCount) { statusCls = "badge-warn"; statusText = `${blockedCount}/${total} blocked`; }
-  else if (d.group) { statusCls = "badge-muted"; statusText = "nothing blocked"; }
-
+  const id = d.identity || {};
+  const services = (P.groups || {})[d.group] || [];
+  const mine = {};
+  for (const u of (d.unblocks || [])) mine[u.service] = u;
   const meta = [];
   if (d.ids && d.ids.length) meta.push(d.ids.join(", "));
-  if (d.group) meta.push(d.discovered ? `${d.group} (by tag)` : d.group);
-  if (d.tags && d.tags.length) meta.push(d.tags.join(" · "));
+  if ((id.macs || []).length) meta.push("MAC " + id.macs.join(", ") + ((id.randomised || []).length ? " (private address)" : ""));
+  else meta.push("no MAC yet");
+  if (id.hostname) meta.push(`“${id.hostname}”`);
+  if (id.kind) meta.push(id.kind);
 
-  const actions = h("div", { class: "device-actions" });
-  if (ov) {
-    actions.append(h("button", {
-      class: "btn btn-sm btn-danger", type: "button", disabled: busy,
-      onclick: () => doCancelOverride(d.name),
-    }, busy ? "…" : "Re-block now"));
-  } else if (d.group) {
-    for (const dur of (store.durations || [])) {
-      actions.append(h("button", {
-        class: "btn btn-sm", type: "button", disabled: busy,
-        title: dur === "forever" ? "Unblock until cancelled" : `Unblock for ${dur}`,
-        onclick: () => doUnblock(d.name, dur),
-      }, dur === "forever" ? "Forever" : dur));
+  const rows = h("div", { class: "svc-grid" });
+  for (const s of services) {
+    const isBlocked = (d.blocked_services || []).includes(s.id);
+    const u = mine[s.id];
+    const acts = [];
+    if (u) {
+      acts.push(h("span", { class: "badge badge-hold", title: `by ${(u.actor || "").replace(/^user:/, "")}` }, `✋ ${untilText(u)}`));
+      acts.push(h("button", { class: "btn btn-xs btn-ghost", type: "button", disabled: busy,
+        onclick: () => doReblock(d.name, [s.id]) }, "re-block"));
+    } else if (isBlocked) {
+      acts.push(h("button", { class: "btn btn-xs", type: "button", disabled: busy,
+        title: `Unblock ${s.name} on ${d.name} until the 8pm switch-off`,
+        onclick: () => doUnblock(d.name, [s.id], "reset") }, "until 8pm"));
+      acts.push(h("button", { class: "btn btn-xs", type: "button", disabled: busy,
+        title: `Unblock ${s.name} on ${d.name} for 2 hours`,
+        onclick: () => doUnblock(d.name, [s.id], "2h") }, "2h"));
     }
-  } else {
-    actions.append(h("span", { class: "hint" }, "—"));
+    rows.append(h("div", { class: "svc-cell" + (u ? " is-hand" : "") },
+      h("span", { class: "svc-ico" }, icon(s.icon)),
+      h("span", { class: "svc-name" }, s.name),
+      h("span", { class: "svc-state " + (isBlocked ? "off" : "on") }, isBlocked ? "blocked" : "allowed"),
+      h("span", { class: "svc-acts" }, acts)));
   }
+  const anyHand = (d.unblocks || []).length > 0;
+  return h("div", { class: "card device-card" + (anyHand ? " is-override" : "") },
+    h("div", { class: "device-head" },
+      h("div", { class: "device-main" },
+        h("div", { class: "device-name" }, d.name,
+          h("span", { class: "badge badge-muted" }, d.discovered ? `${d.group} (by tag)` : d.group),
+          d.use_global_blocked_services ? h("span", { class: "badge badge-muted", title:
+            "AdGuard is ignoring this device's own service list and using the global one. " +
+            "Warden clears this flag the first time it writes a block." }, "global list") : null),
+        h("div", { class: "device-meta" }, meta.join("  ·  "))),
+      h("div", { class: "device-actions" },
+        anyHand
+          ? h("button", { class: "btn btn-sm btn-danger", type: "button", disabled: busy,
+              onclick: () => doReblock(d.name, []) }, busy ? "…" : "Re-block all")
+          : h("button", { class: "btn btn-sm", type: "button", disabled: busy,
+              title: `Unblock everything on ${d.name} until the 8pm switch-off`,
+              onclick: () => doUnblock(d.name, [], "reset") }, busy ? "…" : "Everything until 8pm"))),
+    rows);
+}
 
-  return h("div", { class: "device-row" + (ov ? " is-override" : "") },
+function streamsText(st) {
+  const parts = Object.entries(st || {}).sort((a, b) => (b[1][0] + b[1][1]) - (a[1][0] + a[1][1]))
+    .slice(0, 4).map(([svc, [ok, no]]) => `${svcName(svc)} ${ok}${no ? `/${no} blocked` : ""}`);
+  return parts.length ? "streams: " + parts.join(", ") : "";
+}
+
+function unknownRow(u) {
+  const busy = store.busyDevice === u.ip;
+  const label = u.hostname || u.looks_like || "unknown device";
+  const meta = [u.ip, u.mac ? u.mac + (u.randomised_mac ? " (private address)" : "") : null,
+    u.looks_like ? `looks like a ${u.looks_like}` : null, streamsText(u.streams),
+    u.last_seen ? `seen ${timeAgo(u.last_seen)}` : null].filter(Boolean);
+  const manage = (group) => {
+    const name = prompt(`Bring ${u.ip} under control in the ${group} group.\n\nName it:`,
+      u.hostname || (u.looks_like ? `${u.looks_like} ${u.ip.split(".").pop()}` : ""));
+    if (!name) return;
+    devicesCall(u.ip, () => API.post("/devices/manage", { ip: u.ip, group, name }), `${name}: now in ${group}`);
+  };
+  const groups = ((store.config || {}).groups || []).map((g) => g.name || g);
+  return h("div", { class: "device-row" + (u.watchable ? " is-watchable" : "") },
+    h("div", { class: "device-main" },
+      h("div", { class: "device-name" }, label),
+      h("div", { class: "device-meta" }, meta.join("  ·  "))),
+    h("span", {}),
+    h("div", { class: "device-actions" },
+      ...groups.map((g) => h("button", { class: "btn btn-sm", type: "button", disabled: busy,
+        onclick: () => manage(g) }, g)),
+      h("button", { class: "btn btn-sm btn-ghost", type: "button", disabled: busy,
+        onclick: () => {
+          const note = prompt(`Leave ${label} (${u.ip}) alone? A note for later (optional):`, "");
+          if (note === null) return;
+          devicesCall(u.ip, () => API.post("/devices/ignore", { key: u.key, note }), "Left alone");
+        } }, "Leave alone")));
+}
+
+function knownRow(d) {
+  const busy = store.busyDevice === d.name;
+  const groups = ((store.config || {}).groups || []).map((g) => g.name || g);
+  const cidr = (d.ids || []).some((i) => i.includes("/"));
+  return h("div", { class: "device-row" },
     h("div", { class: "device-main" },
       h("div", { class: "device-name" }, d.name,
-        d.use_global_blocked_services
-          ? h("span", { class: "badge badge-muted", title:
-              "AdGuard is ignoring this device's own service list and using the global one. " +
-              "Warden clears this flag the first time it writes a block." }, "global list")
-          : null),
-      h("div", { class: "device-meta" }, meta.join("  ·  ") || "—")),
-    h("span", { class: "badge " + statusCls }, statusText),
-    actions,
-  );
+        d.unmanaged ? h("span", { class: "badge badge-ok", title: "Listed under unmanaged: in warden.yaml — Warden never writes it" }, "always allowed") : null),
+      h("div", { class: "device-meta" }, [(d.ids || []).join(", "), (d.tags || []).join(" · ")].filter(Boolean).join("  ·  ") || "—")),
+    h("span", {}),
+    h("div", { class: "device-actions" },
+      ...(d.unmanaged || cidr ? [] : groups.map((g) => h("button", { class: "btn btn-sm", type: "button",
+        disabled: busy, title: `Bring ${d.name} into the ${g} group`,
+        onclick: () => devicesCall(d.name, () => API.post("/devices/manage", { client: d.name, group: g }),
+          `${d.name}: now in ${g}`) }, g)))));
+}
+
+// -- Attempts (who tried which service) ---------------------------------------
+// AdGuard's own Query Log could not answer "which devices have been trying YouTube?":
+// on this network it kept about a minute of traffic, and named half the house after a
+// 10.7.11.0/26 catch-all. Warden reads the log every few seconds and keeps its own
+// tally (warden/querylog.py); this page is that tally, per device and per service,
+// plus every address on the network and the ones that never ask AdGuard at all.
+// Parent-only on the server: a list of devices that get round the blocks is not for
+// the kids, so a viewer gets a sign-in prompt instead of a toast.
+//
+// Colours are from a parent's side of the fence: "got through" is the amber one,
+// "blocked" is the reassuring one — the same way round as the Devices page's
+// "all blocked" badge, and the opposite of the dashboard's on/off switches.
+const ATTEMPT_WINDOWS = [{ h: 24, label: "24h" }, { h: 168, label: "7 days" },
+                         { h: 720, label: "30 days" }];
+const ATTEMPT_ICONS = {
+  tiktok: "play", twitch: "film", vimeo: "film", dailymotion: "film", hbomax: "film",
+  amazon_streaming: "film", apple_streaming: "film", spotify: "music", deezer: "music",
+  soundcloud: "music", tidal: "music", roblox: "gamepad", minecraft: "gamepad",
+  steam: "gamepad", epic_games: "gamepad", discord: "message", whatsapp: "message",
+  snapchat: "message", telegram: "message", instagram: "message", facebook: "message",
+};
+const ATTEMPT_GROUP_ICONS = { streaming: "film", gaming: "gamepad", social_network: "message",
+                              messenger: "message", ai: "zap" };
+const ATTEMPT_ROWS_FIRST = 120;
+
+function attemptIcon(id, group) {
+  const cfg = ((store.config || {}).services || []).find((s) => s.id === id);
+  return (cfg && cfg.icon) || ATTEMPT_ICONS[id] || ATTEMPT_GROUP_ICONS[group] || "globe";
+}
+
+async function loadAttempts() {
+  const hours = store.attemptsFilter.hours;
+  let reply;
+  try {
+    reply = await API.get("/attempts?hours=" + hours);
+  } catch (e) {
+    if (e.status !== 401) throw e;
+    reply = { denied: true };
+  }
+  // A slow 30-day answer landing after a click on "24h" must not paint a month of
+  // lookups under the 24h button: only the window still selected is kept.
+  if (hours === store.attemptsFilter.hours) store.attempts = reply;
+}
+
+/** Refresh every minute while the page is on screen — re-armed by the timer itself, so
+ *  one failed load (Warden restarting) or one skipped tick does not stop it for good. */
+function scheduleAttemptsPoll() {
+  clearTimeout(store.attemptsPoll);
+  store.attemptsPoll = setTimeout(async () => {
+    store.attemptsPoll = null;
+    if (store.view !== "attempts") return;
+    if (!selectOpenInView()) await loadView("attempts");
+    if (store.view === "attempts" && !store.attemptsPoll) scheduleAttemptsPoll();
+  }, 60000);
+}
+
+/** A focused <select> would be closed by a re-render, so a timed refresh waits. */
+function selectOpenInView() {
+  const el = document.activeElement;
+  return !!(el && el.tagName === "SELECT" && $("#view").contains(el));
+}
+
+function renderAttempts() {
+  const wrap = h("div", {});
+  wrap.append(h("div", { class: "section-head" },
+    h("h2", {}, "Who tried what"),
+    h("span", { class: "hint" },
+      "every device that looked up YouTube, Netflix, TikTok & co — blocked or not")));
+
+  const r = store.attempts;
+  if (!r) return wrap.append(loading()), wrap;
+  if (r.denied) {
+    wrap.append(h("div", { class: "banner banner-info" }, icon("shield", 16),
+      h("div", { class: "attempt-grow" }, h("strong", {}, "Parents only. "),
+        "This page is a record of what every device in the house has been looking up, " +
+        "so it needs a sign-in."),
+      h("a", { class: "btn btn-sm btn-primary", href: signInHref() }, "Sign in")));
+    return wrap;
+  }
+  scheduleAttemptsPoll();
+
+  const f = store.attemptsFilter;
+  wrap.append(...attemptsCoverage(r));
+  wrap.append(attemptsFilters(r));
+  // The data on hand is for another window (a new one was just picked and is loading):
+  // keep the filters, so the choice can be changed again, but never show old rows
+  // under the new window's button.
+  if (r.window_hours !== f.hours) return wrap.append(loading()), wrap;
+  if ((r.services || []).length) wrap.append(attemptServiceChips(r));
+
+  const rows = (r.rows || []).filter((x) =>
+    (!f.service || x.service === f.service)
+    && (f.outcome === "all" || (f.outcome === "allowed" ? x.allowed > 0 : x.blocked > 0))
+    && (f.who === "all" || (f.who === "managed" ? x.managed : !x.managed)));
+  if (!rows.length) {
+    const what = f.service ? ((r.services || []).find((s) => s.id === f.service) || {}).name
+                           || f.service : "any watched service";
+    wrap.append(h("p", { class: "empty" },
+      `Nothing matching looked up ${what} in the last ${windowLabel(r.window_hours)}.`));
+  } else {
+    const list = h("div", { class: "attempt-list" });
+    const shown = store.attemptsMore ? rows : rows.slice(0, ATTEMPT_ROWS_FIRST);
+    for (const x of shown) list.append(attemptRow(x, r));
+    wrap.append(list);
+    if (rows.length > shown.length)
+      wrap.append(h("button", { class: "btn btn-sm btn-ghost rem-more", type: "button",
+        "data-ro": "", onclick: () => { store.attemptsMore = true; render(); } },
+        `Show ${rows.length - shown.length} more`));
+  }
+
+  wrap.append(...attemptDevices(r));
+  return wrap;
+}
+
+function windowLabel(hours) {
+  const w = ATTEMPT_WINDOWS.find((x) => x.h === hours);
+  return w ? w.label : `${hours}h`;
+}
+
+/** What the tally covers, and anything about AdGuard's own log worth knowing. */
+function attemptsCoverage(r) {
+  const c = r.collector || {};
+  const out = [];
+  if (c.state === "fake") {
+    out.push(h("div", { class: "banner banner-warn" }, icon("shield", 16),
+      h("div", {}, h("strong", {}, "AdGuard isn't connected. "),
+        "Warden is running on its stand-in, so there is no query log to read. " +
+        "Nothing below is live.")));
+  } else if (c.state === "disabled") {
+    out.push(h("div", { class: "banner" }, icon("clock", 16),
+      h("div", {}, h("strong", {}, "Collection is switched off "),
+        "(querylog.enabled in warden.yaml). What was counted before is still here.")));
+  } else if (c.state === "failing") {
+    out.push(h("div", { class: "source-warn" }, icon("clock", 15),
+      h("strong", {}, "Can't read AdGuard's log right now"),
+      h("span", {}, ` — ${c.last_error || "no answer"} (${c.failures} tries). ` +
+        `Last good read ${timeAgo(c.last_ok_at)}.`)));
+  } else {
+    const bits = [
+      c.since ? `Counting since ${fmtDateTime(c.since)}` : "Starting up",
+      c.last_ok_at ? `last read ${timeAgo(c.last_ok_at)}` : null,
+      `every ${c.poll_seconds}s`,
+    ].filter(Boolean);
+    const gapMin = Math.round((c.gap_seconds_24h || 0) / 60);
+    out.push(h("div", { class: "banner banner-info" }, icon("clock", 16),
+      h("div", { class: "attempt-grow" }, h("strong", {}, bits.join(" · ") + ". "),
+        "Counts are DNS lookups, not minutes watched — one app opening is several lookups, " +
+        "and a TV's home screen fetches things nobody chose. Nothing earlier than the " +
+        "start of counting is known.",
+        gapMin ? h("div", { class: "attempt-gap" },
+          `Missed about ${gapMin} min in the last 24h: AdGuard dropped rows before ` +
+          "Warden could read them, so an empty stretch there means unknown, not quiet.")
+          : null)));
+  }
+  const log = c.adguard_log || {};
+  if (log.enabled === false)
+    out.push(attemptWarn("AdGuard's query log is switched off",
+      "there is nothing for Warden to read until it is back on (AdGuard → Settings → General)."));
+  if (log.anonymised)
+    out.push(attemptWarn("AdGuard anonymises client addresses",
+      "every device looks the same to it, so none of this can be told apart per device."));
+  if (log.saved_log_newest)
+    out.push(attemptWarn("AdGuard isn't saving its own log",
+      `the newest row it has on disk is from ${fmtDateTime(log.saved_log_newest)}. Warden's ` +
+      "counts carry on while it keeps reading, but AdGuard's Query Log page will only " +
+      "ever show the last few minutes. Usually a full disk on the AdGuard machine."));
+  if ((log.ignored || []).length && log.ignored_enabled === false)
+    out.push(attemptWarn("AdGuard's ignored-domains list is switched off",
+      `${log.ignored.join(", ")} ${log.ignored.length === 1 ? "is" : "are"} still being ` +
+      "logged. Tick the box next to the list in AdGuard → Settings → General → " +
+      "Logs configuration."));
+  return out;
+}
+
+function attemptWarn(title, text) {
+  return h("div", { class: "source-warn" }, icon("shield", 15),
+    h("strong", {}, title), h("span", {}, " — " + text));
+}
+
+function attemptsFilters(r) {
+  const f = store.attemptsFilter;
+  const windows = h("div", { class: "auto-modes attempt-window", role: "group",
+                             "aria-label": "Time window" });
+  for (const w of ATTEMPT_WINDOWS)
+    windows.append(h("button", {
+      class: "auto-mode" + (f.hours === w.h ? " is-on" : ""), type: "button", "data-ro": "",
+      "aria-pressed": String(f.hours === w.h),
+      onclick: () => {
+        if (f.hours === w.h) return;
+        f.hours = w.h; store.attemptsMore = false;
+        render(); loadView("attempts");
+      },
+    }, w.label));
+  const svcOpts = [{ value: "", label: "every service" },
+    ...(r.services || []).map((s) => ({ value: s.id, label: s.name }))];
+  if (f.service && !svcOpts.some((o) => o.value === f.service))
+    svcOpts.push({ value: f.service, label: f.service });
+  const touch = () => { store.attemptsMore = false; render(); };
+  return h("div", { class: "attempt-filters" },
+    windows,
+    sel(f.service, svcOpts, (v) => { f.service = v; touch(); },
+        { "data-ro": "", "aria-label": "Service" }),
+    sel(f.outcome, [{ value: "all", label: "blocked or not" },
+                    { value: "allowed", label: "got through" },
+                    { value: "blocked", label: "was blocked" }],
+        (v) => { f.outcome = v; touch(); }, { "data-ro": "", "aria-label": "Outcome" }),
+    sel(f.who, [{ value: "all", label: "every device" },
+                { value: "unmanaged", label: "not managed by Warden" },
+                { value: "managed", label: "managed by Warden" }],
+        (v) => { f.who = v; touch(); }, { "data-ro": "", "aria-label": "Devices" }));
+}
+
+/** One chip per service seen: how many devices, and how many got through unmanaged. */
+function attemptServiceChips(r) {
+  const f = store.attemptsFilter;
+  const box = h("div", { class: "clients-row attempt-chips" });
+  for (const s of r.services) {
+    const on = f.service === s.id;
+    box.append(h("button", {
+      class: "chip attempt-chip" + (on ? " is-on" : ""), type: "button", "data-ro": "",
+      title: `${s.devices} device${s.devices === 1 ? "" : "s"} · ${s.allowed} lookups got ` +
+             `through · ${s.blocked} blocked` + (s.warden_switch ? " · Warden switches this" : ""),
+      onclick: () => { f.service = on ? "" : s.id; store.attemptsMore = false; render(); },
+    }, icon(attemptIcon(s.id, s.group), 14), s.name, ` · ${s.devices}`,
+      s.unmanaged_allowed ? h("span", { class: "attempt-chip-warn",
+        title: "devices Warden doesn't manage, where it got through" },
+        ` ${s.unmanaged_allowed} unmanaged`) : null));
+  }
+  return box;
+}
+
+function deviceBadge(x) {
+  if (x.managed === null || x.managed === undefined) return h("span", { class: "badge badge-muted",
+    title: "AdGuard's client list couldn't be read, so whether Warden manages this isn't known right now" },
+    "not known");
+  if (x.managed) return h("span", { class: "badge badge-muted", title:
+    `Warden manages this device (AdGuard client "${x.adguard_client}")` }, x.group);
+  if (x.adguard_client) return h("span", { class: "badge badge-muted", title:
+    `AdGuard knows it as "${x.adguard_client}", but no Warden group claims it` }, "not managed");
+  return h("span", { class: "badge badge-warn", title:
+    "No AdGuard client of its own — nothing Warden switches applies to it" }, "unknown device");
+}
+
+function deviceLabel(x) {
+  return x.name || x.client;
+}
+
+function attemptMeta(x) {
+  const meta = [x.client];
+  if (x.name) meta.push(x.name_source === "client" ? "AdGuard client" : `name from ${x.name_source}`);
+  if (x.looks_like) meta.push(`looks like ${x.looks_like}`);
+  if (x.top_domains && x.top_domains.length) meta.push(x.top_domains.join(", "));
+  return meta.join("  ·  ");
+}
+
+function attemptRow(x, r) {
+  const counts = h("div", { class: "attempt-counts" });
+  if (x.allowed) counts.append(h("span", { class: "badge badge-warn",
+    title: x.restricted ? `${x.restricted} of them answered with the safe-search version` : "" },
+    `${x.allowed} got through`));
+  if (x.blocked) counts.append(h("span", { class: "badge badge-ok" }, `${x.blocked} blocked`));
+  if (x.tracker) counts.append(h("span", { class: "attempt-tracker", title:
+    "Dropped by an ad/tracker blocklist — that is the service's telemetry going nowhere, " +
+    "not the service itself being blocked" }, `${x.tracker} tracker`));
+  return h("div", { class: "attempt-row" + (x.allowed && x.managed === false ? " is-open" : "") },
+    h("div", { class: "attempt-svc" },
+      h("span", { class: "svc-ico" }, icon(attemptIcon(x.service, null))),
+      h("span", {}, x.service_name)),
+    h("div", { class: "attempt-dev" },
+      h("div", { class: "device-name" }, deviceLabel(x), deviceBadge(x)),
+      h("div", { class: "device-meta", title: attemptMeta(x) }, attemptMeta(x))),
+    counts,
+    attemptStrip(x, r),
+    h("span", { class: "attempt-when",
+      title: `first ${fmtDateTime(x.first_seen)} · last ${fmtDateTime(x.last_seen)} · ` +
+             `${x.hours_active} hour${x.hours_active === 1 ? "" : "s"} with lookups` },
+      timeAgo(x.last_seen)));
+}
+
+/** When: one cell per slot the server bucketed into — UTC hours for 24h, the house's
+ *  local dates for longer windows. Built from `r.slots` rather than by stepping the
+ *  browser's clock, which loses today's cell across the October clock change and when
+ *  the browser is in another timezone. Amber if anything got through, green if it was
+ *  all blocked; tracker-only hours never arrive. */
+function attemptStrip(x, r) {
+  const strip = h("div", { class: "attempt-strip", "aria-hidden": "true" });
+  const byKey = new Map((x.timeline || []).map(([k, a, b]) => [k, [a, b]]));
+  const label = (k) => {
+    if (r.timeline_unit !== "day") return fmtTime(k);
+    const [y, m, d] = k.split("-").map(Number);
+    return new Date(y, m - 1, d).toLocaleDateString(undefined,
+      { weekday: "short", day: "numeric", month: "short" });
+  };
+  for (const k of (r.slots || [])) {
+    const v = byKey.get(k);
+    const cls = !v ? "" : v[0] ? " is-through" : v[1] ? " is-blocked" : "";
+    strip.append(h("span", { class: "attempt-cell" + cls,
+      title: v ? `${label(k)}: ${v[0]} got through, ${v[1]} blocked` : label(k) }));
+  }
+  return strip;
+}
+
+/** AdGuard's statistics span, in words: "today" for its default 24 hours. */
+function statsSpan(r) {
+  const hrs = r.stats_hours || 24;
+  return hrs === 24 ? "today" : hrs % 24 === 0 ? `in ${hrs / 24} days` : `in ${hrs}h`;
+}
+
+/** Every address that asked AdGuard anything, and the ones on the network that didn't. */
+function attemptDevices(r) {
+  const out = [];
+  const devices = r.devices || [];
+  out.push(h("div", { class: "section-head section-head-sub" },
+    h("h3", {}, "Every device that asked AdGuard"),
+    h("span", { class: "hint" }, r.stats_available
+      ? `lookups ${statsSpan(r)} are AdGuard's own count; 'looks like' is from what each one looks up`
+      : "from Warden's own count — AdGuard's statistics weren't available")));
+  if (!devices.length) out.push(h("p", { class: "empty" }, "No devices seen yet."));
+  else {
+    const list = h("div", { class: "attempt-list" });
+    for (const d of devices) list.append(attemptDeviceRow(d, r));
+    out.push(list);
+  }
+  const silent = r.silent || [];
+  if (silent.length) {
+    const span = (r.stats_hours || 24) === 24 ? "all day" : statsSpan(r).replace("in ", "for ");
+    out.push(h("div", { class: "section-head section-head-sub" },
+      h("h3", {}, `On the network, but silent ${span}`),
+      h("span", { class: "hint" },
+        "AdGuard knows these addresses yet they made no lookups — switched off, asleep, " +
+        "or using a DNS server of their own (Chromecasts and Google TVs are known to)")));
+    const list = h("div", { class: "attempt-list" });
+    for (const d of silent)
+      list.append(h("div", { class: "attempt-devrow" },
+        h("div", { class: "attempt-dev" },
+          h("div", { class: "device-name" }, deviceLabel(d), deviceBadge(d)),
+          h("div", { class: "device-meta" }, [d.client,
+            d.name ? (d.name_source === "client" ? "AdGuard client" : `name from ${d.name_source}`)
+                   : "no name (ARP)",
+            d.looks_like ? `looks like ${d.looks_like}` : null,
+            d.last_seen ? `last lookup ${fmtDateTime(d.last_seen)}` : null,
+          ].filter(Boolean).join("  ·  "))),
+        h("span", { class: "attempt-when" }, "silent")));
+    out.push(list);
+  }
+  return out;
+}
+
+function attemptDeviceRow(d, r) {
+  const svcName = (id) => ((r.services || []).find((s) => s.id === id) || {}).name || id;
+  const tags = h("div", { class: "attempt-counts" });
+  if (d.encrypted_dns) tags.append(h("span", { class: "badge badge-danger", title:
+    "It looked up a public encrypted-DNS resolver (dns.google and the like) — the first step " +
+    "of sending its lookups somewhere AdGuard never sees. Close port 853 and those resolvers " +
+    "on the firewall." }, `tries its own DNS ×${d.encrypted_dns}`));
+  for (const s of d.services || [])
+    tags.append(h("span", { class: "chip chip-quiet attempt-mini" }, svcName(s)));
+  const meta = [d.client,
+    d.name ? (d.name_source === "client" ? "AdGuard client" : `name from ${d.name_source}`) : null,
+    d.looks_like ? `looks like ${d.looks_like}` : null,
+    d.last_seen ? `last lookup ${timeAgo(d.last_seen)}` : null,
+  ].filter(Boolean).join("  ·  ");
+  return h("div", { class: "attempt-devrow" },
+    h("div", { class: "attempt-dev" },
+      h("div", { class: "device-name" }, deviceLabel(d), deviceBadge(d)),
+      h("div", { class: "device-meta", title: Object.entries(d.hints || {})
+        .map(([k, n]) => `${k} ×${n}`).join(", ") }, meta)),
+    tags,
+    h("span", { class: "attempt-when", title: `${d.lookups_seen} lookups counted by Warden` },
+      d.lookups_24h != null ? `${d.lookups_24h.toLocaleString()} ${statsSpan(r)}` : `${d.lookups_seen}`));
 }
 
 // -- Activity ----------------------------------------------------------------
@@ -2153,7 +3173,36 @@ async function loadPractice(fresh) {
     P.stats = stats.today;
     P.secondOpinion = stats.second_opinion;
   } catch { /* the tally is decoration; never block writing on it */ }
+  await Promise.all([loadToday(), canControl() ? loadHandwriting() : null]);
   if (fresh || !P.task) await newTask();
+}
+
+async function loadToday() {
+  try { padState().today = await API.get("/practice/today"); } catch { /* decoration */ }
+}
+
+/** The scanned pages, for a parent. A 401 here just means "not a parent". */
+async function loadHandwriting() {
+  try { store.handwriting = await API.get("/handwriting/pages"); }
+  catch { store.handwriting = null; }
+}
+
+/* A signal that moves one of the day's three refreshes the strip — patched in place,
+ * never a full render, because a full render rebuilds the drawing boxes and an hourly
+ * Atom poll must not land in the middle of a stroke. */
+let todayRefresh = 0;
+function refreshTodaySoon(key) {
+  if (store.view !== "numbers") return;
+  clearTimeout(todayRefresh);
+  todayRefresh = setTimeout(async () => {
+    await loadToday();
+    paintToday();
+    if (key.startsWith("handwriting.") && canControl()) {
+      await loadHandwriting();
+      const a = $("#hw-admin-mount");
+      if (a) a.replaceChildren(handwritingAdmin() || "");
+    }
+  }, 400);
 }
 
 async function newTask() {
@@ -2175,8 +3224,9 @@ function renderNumbers() {
   const P = padState();
   const wrap = h("div", {});
   wrap.append(h("div", { class: "section-head" },
-    h("h2", {}, "Numbers"),
+    h("h2", {}, "Numbers and writing"),
     P.stats ? scoreStrip(P.stats) : null));
+  wrap.append(h("div", { id: "today-mount" }, todayStrip(P.today)));
 
   if (!P.task) { wrap.append(loading()); return wrap; }
 
@@ -2222,7 +3272,291 @@ function renderNumbers() {
       ". Warden will still spot a back-to-front digit; it just has no second opinion " +
       "to check itself against."));
   }
+  if (canControl()) wrap.append(h("div", { id: "hw-admin-mount" }, handwritingAdmin()));
   return wrap;
+}
+
+/* ── today's three ──────────────────────────────────────────────────────────
+ * Atom, the numbers and the handwriting page: screens wait for all three. The
+ * scanned page is the one that most needs saying out loud — a scanner gives no
+ * answer, so without this he scans a page with no date on it and simply finds that
+ * nothing happens. The strip is a guide; whether screens come on is the rule's call. */
+function todayStrip(t) {
+  if (!t) return null;
+  const a = t.atom || {}, n = t.numbers || {}, w = t.handwriting;
+  const items = [
+    todayItem("Atom", a.done == null ? "no news from Atom yet"
+      : `${a.completed ?? 0} of ${a.due ?? 0} islands today`, a.done),
+    todayItem("Numbers", `${n.right ?? 0} of ${n.target ?? 10} right`, n.done),
+  ];
+  // The page is every other day (handwriting.every_days): "up to date" is a page today,
+  // or a day off because yesterday's counted. Saying when the next one is due is what
+  // makes a day off feel earned rather than forgotten.
+  const wOk = w ? (w.up_to_date ?? w.done) : true;
+  if (w) {
+    const next = w.every_days > 1 && w.next_due ? ` — next one ${dayWord(w.next_due)}` : "";
+    const text = w.done ? `page done${next}`
+      : wOk ? `not needed today${next}`
+      : !w.set_up ? "the scanner isn't set up yet"
+      : (w.problem || "not scanned yet");
+    items.push(todayItem("Writing page", text, wOk, !wOk && w.pages > 0));
+  }
+  const all = a.done && n.done && wOk;
+  const box = h("div", { class: "today" + (all ? " is-done" : "") },
+    h("div", { class: "today-strip" }, items));
+  if (all) box.append(h("div", { class: "today-all" }, "All three done!"));
+  if (w && w.done && w.answer_mark) box.append(answerLine(w));
+  if (w && w.passage && !w.done) {
+    box.append(h("div", { class: "today-passage" },
+      h("div", { class: "today-passage-lbl" }, (w.due ?? true)
+        ? "Today's writing — copy this out, with the date at the top"
+        : "Not needed today — but copy it now and your next one moves along a day"),
+      h("div", { class: "today-passage-text" }, w.passage),
+      w.question ? h("div", { class: "today-question" },
+        h("div", { class: "today-passage-lbl" },
+          "Then answer this underneath — start with \u201cAnswer:\u201d"),
+        h("div", { class: "today-question-text" }, w.question)) : null));
+  }
+  const chk = checkPanel(t.check);
+  if (chk) box.append(chk);
+  return box;
+}
+
+/** How his answer to the passage's question was marked — once his page is in. The
+ *  answer it wanted is only ever sent after that, so it can't be copied from here. */
+function answerLine(w) {
+  const m = w.answer_mark;
+  const text = m === "right" ? "And you got the question right!"
+    : m === "not_right" ? `The question wanted: \u201c${w.answer || "?"}\u201d. Have a look back at the passage.`
+    : "No answer to the question spotted \u2014 write it under your copy, starting \u201cAnswer:\u201d."
+      + (w.answer ? ` (It was \u201c${w.answer}\u201d.)` : "");
+  return h("div", { class: "today-answer" + (m === "right" ? " is-right" : "") }, text);
+}
+
+/* ── "check now" ────────────────────────────────────────────────────────────
+ * He has finished something and doesn't want to wait for the hourly look. The
+ * server re-reads Atom and the scanner folder, then wakes only the rules waiting on
+ * his work — the button is offered only while one is (checknow.py). What it says
+ * back is the rule's own answer. */
+function checkPanel(c) {
+  if (!c) return null;
+  const P = padState();
+  // an answer is about that moment: after a few minutes it is old news, not an answer
+  const res = P.checkResult && Date.now() - (P.checkAt || 0) < CHECK_SHOWN_MS ? P.checkResult : null;
+  const box = h("div", { class: "today-check" });
+  if (c.available || P.checking) {
+    box.append(h("button", {
+      class: "btn btn-primary", "data-ro": "", disabled: !!P.checking, onclick: checkNow,
+    }, P.checking ? "Looking at Atom, your numbers and your page\u2026"
+                  : "I've done my work \u2014 check now"));
+  }
+  if (res) box.append(checkAnswer(res));
+  else if (!c.available && c.next_look && isToday(c.next_look)) {
+    box.append(h("div", { class: "today-check-note" },
+      `Warden looks next at ${fmtTime(c.next_look)}.`));
+  }
+  return box.childNodes.length ? box : null;
+}
+
+const CHECK_SHOWN_MS = 5 * 60e3;
+
+function isToday(iso) {
+  const d = new Date(iso);
+  return !isNaN(d) && d.toDateString() === new Date().toDateString();
+}
+
+function checkAnswer(res) {
+  const lines = [];
+  if (res.error) lines.push(h("div", { class: "today-check-line is-trouble" }, res.error));
+  else if (!(res.rules || []).length) {
+    lines.push(h("div", { class: "today-check-line" },
+      "Nothing is waiting on your work just now"
+      + (res.next_look && isToday(res.next_look)
+        ? ` \u2014 Warden looks next at ${fmtTime(res.next_look)}.` : ".")));
+  }
+  const many = (res.rules || []).length > 1;
+  for (const r of res.rules || []) {
+    const head = r.answer === true
+      ? (r.applied ? "All done \u2014 screens are coming on!"
+                   : "All done \u2014 your screens are already on.")
+      : r.answer === false ? "Not yet."
+      : "Warden couldn't tell just now"
+        + (r.next_look ? ` \u2014 it'll look again at ${fmtTime(r.next_look)}.` : ".");
+    lines.push(h("div", { class: "today-check-line" + (r.answer === true ? " is-done" : "") },
+      many ? h("span", { class: "today-check-rule" }, r.name + ": ") : null,
+      h("strong", {}, head),
+      r.answer !== true && r.explanation ? " " + r.explanation : ""));
+  }
+  if (res.repeat) {
+    lines.push(h("div", { class: "today-check-note" },
+      `That was ${timeAgo(res.at)} \u2014 you can ask again in `
+      + (res.cooldown_left >= 60 ? `${Math.ceil(res.cooldown_left / 60)} min.`
+                                 : `${res.cooldown_left}s.`)));
+  }
+  return h("div", { class: "today-check-answer" }, lines);
+}
+
+async function checkNow() {
+  const P = padState();
+  if (P.checking) return;
+  P.checking = true;
+  P.checkResult = null;
+  paintToday();
+  try {
+    P.checkResult = await API.post("/practice/check-now");
+  } catch (e) {
+    P.checkResult = { error: `Couldn't check just now: ${e.message}` };
+  } finally {
+    P.checking = false;
+    P.checkAt = Date.now();
+    await loadToday();
+    paintToday();
+  }
+}
+
+/** Repaint just the strip — never a full render, which would wipe a half-drawn number. */
+function paintToday() {
+  const m = $("#today-mount");
+  if (m) m.replaceChildren(todayStrip(padState().today) || "");
+}
+
+/** "today" / "tomorrow" / "Wednesday" for a local ISO date. */
+function dayWord(iso) {
+  const d = new Date(iso + "T12:00:00");
+  const t = new Date(); t.setHours(12, 0, 0, 0);
+  const diff = Math.round((d - t) / 86400000);
+  if (diff === 0) return "today";
+  if (diff === 1) return "tomorrow";
+  return d.toLocaleDateString([], { weekday: "long" });
+}
+
+function todayItem(label, text, done, trouble) {
+  return h("div", { class: "today-item" + (done ? " is-done" : trouble ? " is-trouble" : "") },
+    h("span", { class: "today-mark", "aria-hidden": "true" }, done ? "\u2713" : trouble ? "!" : "\u00b7"),
+    h("span", { class: "today-text" },
+      h("span", { class: "today-lbl" }, label),
+      h("span", { class: "today-val" }, text)));
+}
+
+/* ── the scanned pages, for a parent ────────────────────────────────────────
+ * What Warden read off each page and what it decided, with the say-so to overrule
+ * it: a model reading a seven-year-old's hand will sometimes miss a date that is
+ * plainly there. Parents only — the server refuses everyone else these routes. */
+const HW_STATUS = {
+  accepted: ["Counted", "badge-ok"], needs_review: ["Needs you", "badge-warn"],
+  reading: ["Reading\u2026", "badge-accent"], rejected: ["Rejected", "badge-danger"],
+  duplicate: ["Same file again", "badge-muted"],
+};
+
+function handwritingAdmin() {
+  const H = store.handwriting;
+  if (!H) return null;
+  const st = H.status || {};
+  const lp = st.last_poll || {};
+  const bits = [];
+  if (!st.inbox) bits.push("no scanner folder set up (handwriting.inbox in config/warden.yaml)");
+  else {
+    bits.push(`watching ${st.inbox}`);
+    if (st.inbox_error) bits.push(`can't open it: ${st.inbox_error}`);
+    else if (lp.ok === false) bits.push(`can't read it: ${lp.error}`);
+    else if (lp.at) bits.push(`looked ${timeAgo(lp.at)}`);
+  }
+  if (st.reader && !st.reader.available) bits.push(`can't read pages: ${st.reader.why}`);
+  const list = h("div", { class: "hw-list" });
+  const pages = H.pages || [];
+  const cur = hwPassage(H.passage);
+  if (cur) list.append(cur);
+  if (!pages.length) list.append(h("p", { class: "empty" }, "No pages scanned in the last fortnight."));
+  for (const p of pages) list.append(hwPage(p));
+  return h("div", {},
+    h("div", { class: "section-head section-head-sub" },
+      h("h3", {}, "Handwriting pages"),
+      h("span", { class: "hint" }, bits.join(" \u00b7 "))),
+    list);
+}
+
+/** The passage he is on — for a parent, so with its answer. */
+function hwPassage(ps) {
+  if (!ps || !ps.text) return null;
+  const bits = [`Passage #${ps.number}`, `${ps.words ?? ps.text.split(/\s+/).length} words`];
+  if (ps.target) bits.push(`asked for ${ps.target}`);
+  bits.push(ps.by === "model" ? "written by the model" : "from the list");
+  if (ps.title) bits.push(`\u201c${ps.title}\u201d`);
+  return h("div", { class: "card hw-passage" },
+    h("div", { class: "hw-facts" }, bits.join(" \u00b7 ")),
+    ps.why ? h("div", { class: "hw-detail" }, `The model couldn't write this one: ${ps.why}`) : null,
+    h("details", { class: "hw-text" },
+      h("summary", {}, ps.question ? "The passage, and its question" : "The passage"),
+      h("p", { class: "hw-detail" }, ps.text),
+      ps.question ? h("p", { class: "hw-detail" }, h("strong", {}, "Q: "), ps.question) : null,
+      ps.question ? h("p", { class: "hw-detail" }, h("strong", {}, "A: "), ps.answer || "",
+        (ps.answer_words || []).length
+          ? ` \u2014 marked right if it says any of: ${ps.answer_words.join(", ")}` : "") : null));
+}
+
+const HW_MARK = { right: "answer right", not_right: "answer not right", missing: "no answer" };
+
+function hwPage(p) {
+  const r = p.reading || {};
+  const d = r.date || null;
+  const [label, cls] = HW_STATUS[p.status] || ["Didn't count", "badge-danger"];
+  const img = `/api/handwriting/pages/${p.id}/image`;
+  const facts = [fmtDateTime(p.seen_at)];
+  if (d) facts.push(`date \u201c${d.text || "?"}\u201d${d.line ? ` on line ${d.line}` : ""}`);
+  if (p.words != null) facts.push(`${p.words} words`);
+  if (p.legibility != null) facts.push(p.passage
+    ? `${Math.round(p.legibility * 100)}% of the passage read back`
+    : `legibility ${Math.round(p.legibility * 100)}%`);
+  if (p.pages > 1) facts.push(`${p.pages} pages, first one read`);
+  if (p.answer_mark) facts.push(HW_MARK[p.answer_mark] || p.answer_mark);
+  if ((p.decided_by || "").startsWith("user:")) facts.push(`decided by ${p.decided_by.slice(5)}`);
+  const q = (p.task || {}).question;
+  const acts = [];
+  if (p.status !== "duplicate") {
+    if (p.status !== "accepted")
+      acts.push(h("button", { class: "btn btn-sm btn-good", onclick: () => hwDecide(p.id, "accept") }, "Count it"));
+    if (p.status !== "rejected")
+      acts.push(h("button", { class: "btn btn-sm btn-danger", onclick: () => hwDecide(p.id, "reject") }, "Doesn't count"));
+    if (p.image)
+      acts.push(h("button", { class: "btn btn-sm btn-ghost", onclick: () => hwDecide(p.id, "reread") }, "Read again"));
+  }
+  return h("div", { class: "card hw-page" },
+    p.image
+      ? h("a", { class: "hw-thumb", href: img, target: "_blank", rel: "noopener" },
+          h("img", { src: img, alt: `scanned page ${p.id}`, loading: "lazy" }))
+      : h("div", { class: "hw-thumb hw-thumb-none" }, "no image"),
+    h("div", { class: "hw-body" },
+      h("div", { class: "hw-top" },
+        h("span", { class: `badge ${cls}` }, label),
+        h("span", { class: "hw-file" }, p.file)),
+      p.problem ? h("div", { class: "hw-problem" }, p.problem) : null,
+      p.detail ? h("div", { class: "hw-detail" }, p.detail) : null,
+      h("div", { class: "hw-facts" }, facts.join(" \u00b7 ")),
+      r.body ? h("details", { class: "hw-text" },
+        h("summary", {}, "What Warden read"),
+        h("pre", {}, r.body),
+        p.passage ? h("p", { class: "hw-detail" }, "The passage: ", p.passage) : null,
+        q ? h("p", { class: "hw-detail" }, "The question: ", q, " \u2014 he answered ",
+          r.answer ? `\u201c${r.answer}\u201d` : "nothing Warden could find",
+          p.task.answer ? ` (wanted \u201c${p.task.answer}\u201d)` : "") : null,
+        r.notes ? h("p", { class: "hw-detail" }, r.notes) : null) : null,
+      acts.length ? h("div", { class: "hw-actions" }, acts) : null));
+}
+
+async function hwDecide(id, what) {
+  let body = {};
+  if (what === "reject") {
+    const note = prompt("Why doesn't this page count? Luke sees this.", "");
+    if (note === null) return;
+    body = { note };
+  }
+  try {
+    await API.post(`/handwriting/pages/${id}/${what}`, body);
+    toast(what === "accept" ? "Counted" : what === "reject" ? "Marked as not counting"
+                            : "Read again", "ok");
+  } catch (e) { toast(`Could not do that: ${e.message}`, "error"); }
+  await Promise.all([loadHandwriting(), loadToday()]);
+  if (store.view === "numbers") render();
 }
 
 /** Today's score, and the streak — the only nod to a game this page makes. */
@@ -2257,7 +3591,13 @@ function digitBox(i, box, size, verdict) {
   return h("div", { class: cls },
     cv,
     verdict
-      ? h("div", { class: "pad-mark" }, verdict.verdict === "pass" ? "✓" : "✗")
+      ? h("div", { class: "pad-mark" },
+          verdict.verdict === "pass" ? "✓" : "✗",
+          // Name the reversal on the box itself. "Back to front" is the phrase he
+          // needs to recognise, and a bare ✗ teaches him nothing about which of the
+          // several ways of being wrong this one was.
+          verdict.verdict === "backwards"
+            ? h("span", { class: "pad-flip" }, "back to front") : null)
       : h("button", {
           class: "pad-rub", "data-ro": "", title: "Rub this one out",
           onclick: () => { box.strokes = []; paint(); },
@@ -2407,11 +3747,19 @@ async function nextNumber() {
 function nudgePanel(res) {
   const n = res.wrong_count;
   const word = n === 1 ? "one" : n === 2 ? "two" : String(n);
+  // If every miss is a reversal, say so. It tells him WHAT to look for without
+  // telling him WHERE, which is the whole shape of this exercise.
+  const allFlipped = (res.reversed_count || 0) === n;
   return h("div", { class: "pad-nudge" },
-    h("div", { class: "pad-nudge-head" }, `You've got ${word} wrong`),
+    h("div", { class: "pad-nudge-head" }, allFlipped
+      ? (n === 1 ? "One of them is back to front" : `${word} of them are back to front`)
+      : `You've got ${word} wrong`),
     h("div", { class: "pad-nudge-sub" },
-      n === 1 ? "Have another look — which one is it?"
-              : "Have another look — which ones are they?"),
+      allFlipped
+        ? (n === 1 ? "Which one is facing the wrong way?"
+                   : "Which ones are facing the wrong way?")
+        : (n === 1 ? "Have another look — which one is it?"
+                   : "Have another look — which ones are they?")),
     h("div", { class: "pad-nudge-hint" },
       "Rub out the one you want to change and write it again."));
 }
@@ -2421,10 +3769,16 @@ function verdictPanel(res) {
   const wrong = res.digits.filter((d) => d.verdict !== "pass");
   const panel = h("div", { class: "pad-verdict " + (res.passed ? "is-ok" : "is-bad") });
 
+  const flipped = wrong.filter((d) => d.verdict === "backwards");
+  const allFlipped = wrong.length > 0 && flipped.length === wrong.length;
   panel.append(h("div", { class: "pad-headline" },
     res.passed
       ? (res.try > 1 ? `You found it! That's ${res.number}` : `Yes! That's ${res.number}`)
-      : "Nearly — let's look at that one"));
+      : allFlipped
+        ? (wrong.length === 1
+            ? `That ${wrong[0].expect} is back to front`
+            : "Those ones are back to front")
+        : "Nearly — let's look at that one"));
 
   if (!res.passed) {
     // One guide per digit that went wrong, not per box: two backwards 3s in a number
@@ -2562,7 +3916,8 @@ const VIEWS = {
   reminders: renderReminders,
   numbers: renderNumbers,
   devices: renderDevices,
-  rules: renderRules,
+  attempts: renderAttempts,
+  rules: renderAutomations,
   sources: renderSources,
   activity: renderActivity,
   about: renderAbout,
@@ -2579,7 +3934,8 @@ function render() {
   // Every other view loses its controls when signed out and says so. Numbers does
   // not: it is built for someone who will never have an account, so the banner would
   // be telling the wrong person to go and sign in.
-  const ro = authOn() && !canControl() && store.view !== "numbers";
+  const ro = authOn() && !canControl() && store.view !== "numbers"
+            && (store.auth || {}).role !== "kid";
   mount.replaceChildren(...(ro ? [readOnlyBanner(), build()] : [build()]));
   applyReadOnly();
   updateChrome();
@@ -2591,6 +3947,7 @@ async function loadView(view) {
     if (view === "dashboard") {
       const st = await API.get("/state");
       if (st && st.holds !== undefined) store.holds = st.holds || {};
+      if (st && st.unblocks !== undefined) store.unblocks = st.unblocks || {};
       store.snapshot = st;
       // separate call: each managed service is probed over SSH, so it's slower and
       // must not hold up the switches rendering
@@ -2600,17 +3957,23 @@ async function loadView(view) {
     }
     else if (view === "reminders") { store.reminders = await API.get("/reminders"); }
     else if (view === "numbers") { await loadPractice(); }
-    else if (view === "rules") { store.rules = await API.get("/rules"); }
+    else if (view === "rules") {
+      const res = await API.get("/automations");
+      store.automations = (res && res.automations) || [];
+      store.autoMeta = res || null;
+      // the pickers' vocabulary carries each fact's live value, so it is refetched
+      // with the view rather than cached for the session
+      try { store.autoCatalog = await API.get("/automations/catalog"); } catch {}
+    }
     else if (view === "sources") {
       const [srcs, sigs] = await Promise.all([API.get("/sources"), API.get("/signals")]);
       store.sources = srcs || []; upsertSignals(sigs || []);
       await loadTargets();
     }
     else if (view === "devices") {
-      const d = await API.get("/devices");
-      store.devices = (d && d.devices) || [];
-      if (d && d.durations) store.durations = d.durations;
+      store.devicesPage = await API.get("/devices");
     }
+    else if (view === "attempts") { await loadAttempts(); }
     else if (view === "activity") { store.audit = await API.get("/audit?limit=100") || []; }
     else if (view === "about") { store.status = await API.get("/status"); }
     render();

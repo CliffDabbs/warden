@@ -100,3 +100,52 @@ async def glyphs() -> dict:
     page animates cannot drift away from what the page will accept.
     """
     return {"glyphs": {str(d): glyph_guide(d) for d in sorted(GLYPHS)}}
+
+
+@router.get("/practice/today")
+async def today(request: Request, subject: str = "") -> dict:
+    """The day's three pieces of work, for the strip at the top of the Numbers page.
+
+    A guide for Luke, not the decision: whether screens come on is the rule's call
+    (it judges Atom on the week's pace, not today's islands). What this does is tell
+    him which of the three is still outstanding, and — for the scanned page, which
+    otherwise vanishes into a scanner without a word — why it didn't count.
+    """
+    ctx = request.app.state.ctx
+    who = _subject(request, subject)
+    hw = getattr(ctx, "handwriting", None)
+    if hw is not None and hw.subject == who:
+        # A model-written passage is written the first time it is needed, and kept: the
+        # first visit of a new writing day may wait a few seconds for it.
+        await hw.ensure_passage(hw.today())
+
+    def sig(key: str):
+        s = ctx.bus.get(key)
+        return None if s is None else s.value
+
+    done_i, due_i = sig(f"atom.{who}.islands_completed_today"), sig(f"atom.{who}.islands_due_today")
+    atom = {"completed": done_i, "due": due_i,
+            "done": (done_i >= due_i) if isinstance(done_i, (int, float))
+            and isinstance(due_i, (int, float)) else None}
+    stats = _svc(request).day_stats(who)
+    target = _svc(request).target()
+    check = getattr(ctx, "checknow", None)
+    return {
+        "subject": who,
+        "atom": atom,
+        "numbers": {"right": stats["right"], "target": target,
+                    "done": stats["right"] >= target},
+        "handwriting": hw.today_view() if hw and hw.subject == who else None,
+        "check": check.status(who) if check is not None else None,
+    }
+
+
+@router.post("/practice/check-now")
+async def check_now(request: Request, subject: str = "") -> dict:
+    """His "check now" button: re-read his sources, then wake the rules waiting on his
+    work (checknow.py). Public, like /attempt — and like it, it cannot assert anything:
+    the rules decide exactly as they would at their next look."""
+    check = getattr(request.app.state.ctx, "checknow", None)
+    if check is None:
+        raise HTTPException(503, "check-now not available")
+    return await check.run(_subject(request, subject))

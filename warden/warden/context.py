@@ -54,16 +54,19 @@ class AppContext:
         self.events = EventHub()
         # assigned by main.py once built:
         self.adguard: Any = None        # AdGuardService
-        self.compiler: Any = None       # RuleCompiler
-        self.engine: Any = None         # RuleEngine
-        self.evaluator: Any = None      # RuleEvaluator (dynamic LLM rules)
+        self.compiler: Any = None       # RuleCompiler (the model client + offline parser)
+        self.engine: Any = None         # RuleEngine (trigger → rule → outcome)
+        self.dispatch: Any = None       # Dispatcher (runs one action against AdGuard/hosts)
         self.registry: Any = None       # SourceRegistry
         self.reader: Any = None         # DocumentReader (newsletter PDFs)
         self.reminders: Any = None      # ReminderBuilder (the daily school reminders page)
         self.hosts: Any = None          # HostControl (start/stop services over SSH)
         self.auth: Any = None           # Auth (login gate; None/disabled = open)
-        self.overrides: Any = None      # OverrideKeeper (expires timed device unblocks)
+        self.unblocks: Any = None       # DeviceUnblocks (per-service device unblocks)
+        self.devicewatch: Any = None    # DeviceWatch (devices followed by MAC; to sort)
         self.practice: Any = None       # PracticeService (number handwriting page)
+        self.handwriting: Any = None    # HandwritingService (the scanned writing page)
+        self.querylog: Any = None       # QueryLogCollector (who tried which service)
 
     # ── audit + change notification ──────────────────────────────────────────
     async def audit(self, actor: str, action: str, target: str = "",
@@ -76,8 +79,8 @@ class AppContext:
     async def record_llm(self, call: LlmCall) -> int:
         """Store an LLM exchange verbatim, and put a line in the activity feed for it.
 
-        Every model call Warden makes comes through here — compiling a rule, evaluating
-        a dynamic one, reading the newsletter. The feed is where the household looks to
+        Every model call Warden makes comes through here — planning, judging or resolving
+        a rule, splitting a sentence into one, reading the newsletter. The feed is where the household looks to
         see what Warden did and why, and "the model decided" is only an answer if the
         exact question and the exact reply are one click from that line: `ref` carries
         the id, GET /api/llm/{id} serves the transcript.
@@ -109,11 +112,13 @@ class AppContext:
                                     "since": row.get("created_at", ""),
                                     "expires_at": row.get("expires_at", "")}
                      for (g, svc), row in self.db.active_pins(utcnow().isoformat()).items()}
+            from .api.routes_state import device_unblocks
             await self.events.publish({
                 "type": "state",
                 "reason": reason,
                 "snapshot": snap.model_dump(mode="json"),
                 "holds": holds,
+                "unblocks": device_unblocks(self),
             })
         except Exception as e:  # never let a UI push break an action
             await self.events.publish({"type": "error", "detail": f"snapshot failed: {e}"})

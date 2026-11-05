@@ -47,6 +47,11 @@ class SignalBus:
     def get(self, key: str) -> Optional[Signal]:
         return self._latest.get(key)
 
+    def forget(self, key: str) -> None:
+        """Retire a key nothing publishes any more (see DB.forget_signal)."""
+        if self._latest.pop(key, None) is not None:
+            self._db.forget_signal(key)
+
     def all(self) -> list[Signal]:
         return list(self._latest.values())
 

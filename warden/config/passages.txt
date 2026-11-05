@@ -1,0 +1,76 @@
+# Passages for Luke to copy out — handwriting.task.passages_file in warden.yaml.
+#
+# One passage per paragraph: separate them with a blank line. Lines starting with #
+# are ignored. Edit freely — Warden reads this file each time, no restart needed.
+# Warden moves to the next passage after each writing day that counts, and goes back
+# to the top when it runs out.
+#
+# About five lines of his handwriting each (he fits roughly eight words to a line), so
+# about 40 words — some shorter (three or four lines), some longer (six or seven).
+# Written for a Year 3 reader, with a few of the Year 3/4 spelling words (library,
+# famous, strange, island, favourite, perhaps, straight, history...) and now and then a
+# number in digits — 2, 3, 5 and 7 are the ones he turns round.
+
+Our class went to the library on Monday. I found a book about a famous explorer who sailed to a strange island and built a hut from 25 palm leaves. Every night he listened to the waves and wrote in his diary by the light of a candle.
+
+The weather was so windy that my kite flew higher than the trees. Dad held the string tightly, but it pulled him forwards like a dog on a lead.
+
+A hedgehog curled up under the hedge in our garden. It was the size of a football and it snuffled quietly while it searched for beetles to eat. In the winter it will build a nest of dry leaves and sleep until the spring arrives.
+
+The rocket counted down from 5 to 1 and then roared into the sky. Perhaps one day I will travel to the Moon and look back at the Earth. I would take a camera, a notebook and enough sandwiches for the whole journey.
+
+Grandma made a cake with 3 layers of chocolate. We had to wait until it was cool, which felt like the longest minute in history. When we finally cut it, there was a slice for everyone and a crumb for the dog.
+
+Penguins cannot fly, but they are brilliant swimmers. They dive into the icy sea to catch fish, then slide back across the ice on their tummies. In the coldest weather they huddle together in a big group, taking turns to stand on the outside where the wind is strongest. Baby penguins are grey and fluffy.
+
+I learned to ride my bicycle without stabilisers. At first I wobbled, but I kept pedalling straight ahead and soon I could ride all the way to the park. Now I want to learn to ride with no hands, but Mum says perhaps next year.
+
+The castle had 57 steps up to the top of the tower. When we reached the top, we could see the river, the woods and a train far away. A guide told us that a king once lived there with his knights, his horses and a very noisy goat.
+
+A dragon lived in a cave behind the waterfall. Every morning it breathed a tiny puff of smoke, just enough to warm its breakfast of toast.
+
+Bees visit hundreds of flowers every day. They carry pollen from plant to plant, which helps fruit and vegetables to grow in gardens and on farms. Back at the hive, they turn the nectar they have collected into sweet, sticky honey.
+
+On a cold winter night the sky was clear and full of stars. I tried to count them, but after 230 I lost my place and had to start again. Dad showed me the Plough, which looks like a giant saucepan.
+
+My friend and I built a den out of blankets and chairs. We made a sign for the door that said: Keep out unless you know the password. The password was banana, but we told everyone by accident, so we had to think of a new one.
+
+The football match was very exciting. Our team was losing 2 to 3, but in the last minute we scored twice and won the game 4 to 3. Everyone cheered so loudly that the birds flew out of the trees.
+
+Dinosaurs lived on the Earth millions of years ago. The biggest ones were longer than a bus, but some were no bigger than a chicken.
+
+When it rains, I put on my wellies and jump in every puddle I can find. The bigger the splash, the happier I am, even if my socks get wet. Afterwards I leave my muddy boots by the back door and have a mug of hot chocolate to warm up. Mum says I must be part frog.
+
+An octopus has 8 arms and 3 hearts. It can change colour to hide from danger, and it can squeeze through a gap no bigger than a coin. Some octopuses are so clever that they can open a jar to get the food inside.
+
+The train left the station at 7 o'clock. We ate our sandwiches as the fields, farms and villages rushed past the window like a film. By lunchtime we could see the sea.
+
+I planted 5 sunflower seeds in a pot. I watered them every day and by the summer they were taller than me, with faces as bright as the sun. In the autumn the birds came to eat the seeds, so we will have to plant some more next year.
+
+A clever fox wanted the grapes at the top of the vine. He jumped and jumped, but he could not reach them, so he said they were sour anyway. Sometimes people say things are not worth having when they cannot get them.
+
+Snow fell all night long. In the morning the garden was white and silent, and we built a snowman with a carrot nose and 2 stones for eyes. By the afternoon the sun came out and he started to melt.
+
+Owls hunt at night. Their big eyes help them to see in the dark, and their soft feathers mean they can fly without making a sound.
+
+We made a volcano for our science experiment. When we poured in the vinegar, red foam bubbled over the top and ran down the sides. Our teacher said that real volcanoes are much hotter, and that their lava can be over a thousand degrees.
+
+The sea was calm and blue. I collected 35 shells in my bucket and found a crab hiding under a rock, waving its claws at me. I carefully put it back in the water and watched it scuttle away sideways.
+
+Robots can be very useful. Some build cars, some explore other planets, and one day a robot might even help me tidy my bedroom. If I built a robot, it would make my bed, feed the fish and remind me where I left my shoes every morning.
+
+It was a strange noise, like a creak and a squeak together. I crept down the stairs and discovered it was only the cat playing with a crisp packet.
+
+The circus came to town with acrobats, jugglers and a clown on a tiny bicycle. The best part was when 2 acrobats balanced on one rope. At the end, the clown fell off his bicycle into a bucket of water and everybody laughed.
+
+Every autumn the leaves change colour from green to red, orange and gold. Then they float down from the trees and crunch under our boots.
+
+A spider spun its web between two branches. In the morning, drops of dew sparkled on every thread like a necklace of tiny diamonds. The spider waited patiently in the middle for a fly to land in its sticky trap.
+
+My cousin lost his tooth while eating an apple. He put it under his pillow, and in the morning he found a shiny coin instead. Now there is a gap in his smile and he whistles every time he speaks.
+
+If dogs could talk, I wonder what they would say. Perhaps they would ask for more dinner, a longer walk and a bigger bed by the fire. Cats would probably just ask us to leave them alone.
+
+The pirate ship had 3 tall masts and a flag with a skull on it. The captain shouted, and 27 pirates climbed the ropes to the very top. They were searching for an island where, people said, a chest of gold was buried under an old palm tree.
+
+There are 7 continents on the Earth. The biggest is Asia and the coldest is Antarctica, where it is so cold that hardly anything can grow. Africa is home to lions, elephants and giraffes, and Europe is where we live.

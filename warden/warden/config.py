@@ -14,6 +14,7 @@ import yaml
 from pydantic import BaseModel
 
 from .models import (
+    HandwritingConfig, NetworkConfig, PracticeConfig, QueryLogConfig,
     AdGuardConfig, Baseline, ClientConfig, GroupConfig, HostConfig,
     ManagedServiceConfig, QuickActionConfig, ServiceConfig, SignalDef,
     SourceConfig, SubjectConfig, WardenConfig,
@@ -35,12 +36,20 @@ class Settings(BaseModel):
     adguard_mode: str = "auto"                 # auto | live | fake
     anthropic_api_key: str = ""
     llm_model: str = "claude-haiku-4-5-20251001"
-    # The dynamic evaluator does the hardest reasoning in the system — judging a rule
-    # AND working out its own next wake-up from clock/term/window arithmetic. That is
-    # where a cheap model shows its limits, so it can be pointed at a stronger one
-    # independently of the compiler. Empty = use llm_model.
+    # Judging a rule against a week of scraped progress is the hardest reasoning in
+    # the system, so it can be pointed at a stronger model. Empty = use llm_model.
     eval_model: str = ""
-    # LLM backend for the rule compiler:
+    # One model per decision, because they are not equally hard. Planning a time and
+    # resolving "block the kids group" are cheap; judging a rule against a week of
+    # scraped progress is the one that needs the reasoning. Empty = fall back to
+    # eval_model (for the judge) or llm_model (for the other two).
+    plan_model: str = ""
+    judge_model: str = ""
+    resolve_model: str = ""
+    # Reading a scanned page of a child's handwriting. One call per page, a page a
+    # day, so it can afford the strong model. Empty = judge, eval, then llm_model.
+    vision_model: str = ""
+    # LLM backend for every model call:
     #   auto = API key if set, else the Claude Code CLI if installed, else the
     #          deterministic parser. api|cli force a path; off = parser only.
     llm_backend: str = "auto"           # auto | api | cli | off
@@ -49,7 +58,6 @@ class Settings(BaseModel):
     port: int = 8080
     db_path: str = "warden.db"
     tz: str = "Europe/London"
-    eval_interval_min: int = 10         # periodic re-evaluation cadence for dynamic rules
     # How long a rule evaluation will wait for a source collection that is running (or
     # due) before deciding without it. Data first, decisions second — but a hung scrape
     # must delay a decision, never strand it.
@@ -58,6 +66,10 @@ class Settings(BaseModel):
     # Enabled iff at least one account exists — auth_users, or the single
     # auth_username/auth_password pair that predates it.
     auth_users: str = ""                # "cliff:pw1,claire:pw2" (the first colon splits)
+    # Kid accounts. Same "name:pw" spelling, but they may only press Run — on a
+    # source or on a rule — and change nothing else. Luke needs to be able to make
+    # Warden go and re-read Atom; he does not need the switches.
+    auth_kids: str = ""                 # "luke:pw"
     auth_username: str = "admin"
     auth_password: str = ""
     auth_secret: str = ""               # cookie-signing key; derived from creds if unset
@@ -74,15 +86,22 @@ class Settings(BaseModel):
             anthropic_api_key=os.getenv("ANTHROPIC_API_KEY", ""),
             llm_model=os.getenv("WARDEN_LLM_MODEL", "claude-haiku-4-5-20251001"),
             eval_model=os.getenv("WARDEN_EVAL_MODEL", ""),
+            plan_model=os.getenv("WARDEN_PLAN_MODEL", ""),
+            # `or`, not a getenv default: .env ships `WARDEN_JUDGE_MODEL=` blank, and a
+            # blank-but-set variable beats the default — that sent every judgement to haiku.
+            judge_model=(os.getenv("WARDEN_JUDGE_MODEL")
+                         or os.getenv("WARDEN_EVAL_MODEL", "")),
+            resolve_model=os.getenv("WARDEN_RESOLVE_MODEL", ""),
+            vision_model=os.getenv("WARDEN_VISION_MODEL", ""),
             host=os.getenv("WARDEN_HOST", "0.0.0.0"),
             port=int(os.getenv("WARDEN_PORT", "8080")),
             db_path=os.getenv("WARDEN_DB", "warden.db"),
             tz=os.getenv("WARDEN_TZ", "Europe/London"),
-            eval_interval_min=int(os.getenv("WARDEN_EVAL_INTERVAL_MIN", "10")),
             collect_wait_sec=int(os.getenv("WARDEN_COLLECT_WAIT_SEC", "180")),
             llm_backend=os.getenv("WARDEN_LLM", "auto"),
             claude_cli=os.getenv("WARDEN_CLAUDE_CLI", "claude"),
             auth_users=os.getenv("WARDEN_USERS", ""),
+            auth_kids=os.getenv("WARDEN_KIDS", ""),
             auth_username=os.getenv("WARDEN_USERNAME", "admin"),
             auth_password=os.getenv("WARDEN_PASSWORD", ""),
             auth_secret=os.getenv("WARDEN_SECRET", ""),
@@ -124,6 +143,11 @@ def load_config(path: str | Path) -> WardenConfig:
         subjects=subjects, sources=sources, signals=signals,
         rules=raw.get("rules") or [],
         quick_actions=quick_actions, hosts=hosts, managed_services=managed,
+        practice=PracticeConfig(**(raw.get("practice") or {})),
+        handwriting=HandwritingConfig(**(raw.get("handwriting") or {})),
+        querylog=QueryLogConfig(**(raw.get("querylog") or {})),
+        unmanaged=list(raw.get("unmanaged") or []),
+        network=NetworkConfig(**(raw.get("network") or {})),
     )
 
 

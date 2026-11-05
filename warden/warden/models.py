@@ -10,7 +10,7 @@ These types are FROZEN: parallel modules import them and must not redefine them.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Any, Literal, Optional
 
@@ -68,6 +68,10 @@ class ServiceConfig(BaseModel):
     name: str
     icon: str = "globe"
     groups: list[str] = Field(default_factory=list)
+    # A label a rules-v2 outcome selector can name ("everything in the streaming
+    # category"), so the set resolves at fire time instead of being frozen into a
+    # list of actions that will silently miss the next service added here.
+    category: Optional[str] = None
 
 
 class SubjectContext(BaseModel):
@@ -165,6 +169,136 @@ class ManagedServiceConfig(BaseModel):
     confirm: bool = True            # ask before stopping (it hits everyone)
 
 
+class PracticeConfig(BaseModel):
+    """What the Numbers page asks for in a day.
+
+    `daily_target` is the one number that says when the numbers are done; it reaches
+    the rules as `practice.<subject>.numbers_done_today`, so the rule's English never
+    has to repeat it and the two can't drift apart.
+    """
+    daily_target: int = 10
+    # Luke's "check now" button (checknow.py). Before waking the rules waiting on his
+    # work it re-collects these sources, so an Atom island finished five minutes ago
+    # is seen now rather than at the next hourly poll. His numbers and his scanned
+    # page need no entry: the numbers are live, and the scanner folder is always
+    # looked at.
+    check_refresh: list[str] = Field(default_factory=list)
+    # One press per this many seconds; a press inside it gets the last answer back.
+    check_cooldown_seconds: int = 120
+
+
+class HandwritingTaskConfig(BaseModel):
+    """What he is asked to write. `free` = anything he likes; `copy` = Warden sets a
+    passage — the next one after each writing day that counted — and checks that what
+    he wrote IS that passage, not just enough words."""
+    kind: str = "free"                # free | copy
+    passages: list[str] = Field(default_factory=list)
+    # A text file of passages, one per paragraph, relative to config/. Read each time,
+    # so a new passage needs no restart. Added to `passages` above.
+    passages_file: str = ""
+    # The two copy checks below decide only when `writing_decides` is on; otherwise
+    # they are measured and shown to parents.
+    # Copy mode: he must have written at least this share of the passage's words
+    # (unreadable ones count — doing it is what counts)…
+    copy_share: float = 0.8
+    # …and at least this share of the passage must be recognisably there, in order.
+    # Low on purpose: it is there to tell "copied the passage" from "wrote his name
+    # thirty times", not to mark spelling or neatness.
+    copy_match: float = 0.5
+    # Who writes the passages. `file` = the list above, in turn. `model` = a new one for
+    # each writing day, at that day's length, with a question about it; the list is
+    # then its style guide, and the fallback when no model can be reached.
+    writer: str = "file"              # file | model
+    # model: passages start at `start_words` on `start_day` and grow by `grow_words`
+    # for every writing day that counts from then on. No ceiling — the household's
+    # call (2026-10-28) was to let them keep building. Before `start_day`, the list.
+    start_day: Optional[date] = None
+    start_words: int = 40
+    grow_words: int = 1
+    # model: a comprehension question under each passage, answered on the page under
+    # his copy. Marked in code; it decides only when `question_decides` is on.
+    question: bool = True
+
+
+class HandwritingConfig(BaseModel):
+    """The scanned handwriting page: where the scanner saves, and what counts.
+
+    `inbox` is a folder Warden can read — a local path, or `smb://host/share/folder`
+    with the share's account taken from the env vars named below. Empty = nothing is
+    watched, and the page reads "no scanner folder set up".
+    """
+    subject: str = "luke"
+    inbox: str = ""
+    username_env: str = "SCAN_SHARE_USER"
+    password_env: str = "SCAN_SHARE_PASS"
+    poll_seconds: int = 30
+    # A scanner writes a file in chunks; one that is still growing is half a page.
+    settle_seconds: int = 20
+    # Writing under the date for the page to count — so a page with only the date on
+    # it is not "a page". Illegible words still count: doing it is what counts.
+    min_words: int = 20
+    # How far down the date may be and still be "at the top": lines of writing.
+    date_within_lines: int = 2
+    # A page this similar (0-1) to one that counted on an earlier day is the same page.
+    repeat_similarity: float = 0.85
+    # A page is needed at least every N days: 1 = every day, 2 = every other day (a
+    # page today covers tomorrow too). `up_to_date` is the signal that says so.
+    every_days: int = 1
+    # Whether the WRITING decides as well as the date. On: the checks on what he wrote
+    # (is it handwriting, enough of the passage, is it the passage, the same word over
+    # and over, a repeat of an earlier page) can stop a page counting. Off: today's date
+    # at the top is enough — the writing is still read and measured, and a parent sees
+    # what those checks found, but they decide nothing.
+    writing_decides: bool = True
+    # Whether the answer to the passage's question decides too. Off: it is marked and
+    # shown (to a parent, and to Luke once his page is in), and decides nothing.
+    question_decides: bool = False
+    task: HandwritingTaskConfig = Field(default_factory=HandwritingTaskConfig)
+
+
+class QueryLogConfig(BaseModel):
+    """What the Attempts page watches for in AdGuard's query log, and for how long.
+
+    Config rather than code because which services count as worth a parent's attention
+    is a household decision. The groups are AdGuard's own catalogue groups; `cdn`,
+    `hosting`, `privacy`, `software` and `shopping` are left out by default because
+    their rules (every *.amazonaws.com, every Cloudflare name) match nearly every
+    device all day long and would bury the handful of lookups that matter.
+    Services Warden itself switches (`services:`) are always watched.
+    """
+    enabled: bool = True
+    poll_seconds: int = 15            # AdGuard keeps ~1000 rows in memory; stay well inside it
+    keep_days: int = 30               # how far back the page can look
+    watch_groups: list[str] = Field(default_factory=lambda: [
+        "streaming", "gaming", "social_network", "dating", "gambling", "ai", "messenger"])
+    watch_services: list[str] = Field(default_factory=list)   # extra ids, any group
+    ignore_services: list[str] = Field(default_factory=list)  # ids never recorded
+    ignore_clients: list[str] = Field(default_factory=list)   # addresses never recorded
+    # hostnames (fnmatch) never attributed to a service, on top of querylog.BACKGROUND_HOSTS
+    ignore_hosts: list[str] = Field(default_factory=list)
+
+
+class NetworkConfig(BaseModel):
+    """Following devices as their addresses change (warden/devicewatch.py).
+
+    AdGuard knows a device only by IP, and DHCP moves IPs: on 2026-10-22 the Samsung
+    TV took the address AdGuard had for Luke's laptop, and from then on the TV got the
+    kids' rules. With `leases_host` set, Warden reads the DHCP server's leases (and its
+    ARP table) over SSH, knows each managed device by its MAC address, and rewrites
+    AdGuard's addresses for it when they move — no static IPs needed. Without it,
+    Warden can only warn.
+    """
+    leases_host: str = ""             # a `hosts:` entry (pfSense), read over SSH
+    poll_seconds: int = 300
+    # A managed device with no DNS at any of its addresses for this long is reported
+    # as gone quiet — usually it has moved to an address Warden doesn't know.
+    silent_hours: int = 48
+    # Hostnames too common to identify a device by (four phones here are "iphone").
+    generic_hostnames: list[str] = Field(default_factory=lambda: [
+        "iphone", "ipad", "android", "samsung", "localhost", "unknown", "espressif",
+        "amazon", "echo", "google-home", "chromecast", "lg", "tv"])
+
+
 class WardenConfig(BaseModel):
     adguard: AdGuardConfig = Field(default_factory=AdGuardConfig)
     groups: list[GroupConfig] = Field(default_factory=list)
@@ -177,6 +311,13 @@ class WardenConfig(BaseModel):
     quick_actions: list[QuickActionConfig] = Field(default_factory=list)
     hosts: list[HostConfig] = Field(default_factory=list)
     managed_services: list[ManagedServiceConfig] = Field(default_factory=list)
+    # AdGuard clients Warden must never write, whatever their tags say — the Shield,
+    # which the household wants always allowed (2026-11-04).
+    unmanaged: list[str] = Field(default_factory=list)
+    network: NetworkConfig = Field(default_factory=NetworkConfig)
+    practice: PracticeConfig = Field(default_factory=PracticeConfig)
+    handwriting: HandwritingConfig = Field(default_factory=HandwritingConfig)
+    querylog: QueryLogConfig = Field(default_factory=QueryLogConfig)
 
     # convenience lookups -----------------------------------------------------
     def group(self, name: str) -> Optional[GroupConfig]:
@@ -260,17 +401,29 @@ class ServiceToggle(BaseModel):
 
 
 class DeviceOverride(BaseModel):
-    """A standing exemption for one device from Warden's group-level writes.
-
-    `expires_at` None means "until cancelled" — the UI's Forever option. Anything
-    else is an ISO timestamp the keeper sweeps for, restoring the device's group
-    state the moment it passes.
-    """
+    """The old whole-device exemption (until 2026-11-04). Only read once, at start-up,
+    to turn any left in the database into per-service unblocks (overrides.py)."""
     client: str
     kind: str = "unblock"
     created_at: Optional[str] = None
     expires_at: Optional[str] = None      # None = forever (until cancelled)
     actor: str = "user"
+
+
+class DeviceUnblock(BaseModel):
+    """One service unblocked by hand on one device: "Disney+ on the Living Room TV".
+
+    While it stands, group writes leave that service on that device alone. It ends
+    at the next scheduled reset of its group (the 8pm switch-off), or at `expires_at`
+    (the 2-hour option, or a 04:00 safety net), and the device then goes back in line
+    with its group rather than being blocked outright.
+    """
+    client: str
+    service: str
+    created_at: Optional[str] = None
+    expires_at: str = ""
+    actor: str = "user"
+    until: str = "reset"                  # reset | 2h — what the parent chose
 
 
 class DeviceInfo(BaseModel):
@@ -284,7 +437,8 @@ class DeviceInfo(BaseModel):
     managed_blocked: list[str] = Field(default_factory=list)   # of Warden's services
     managed_total: int = 0
     use_global_blocked_services: bool = False
-    override: Optional[DeviceOverride] = None
+    unblocks: list[DeviceUnblock] = Field(default_factory=list)
+    unmanaged: bool = False                # named in config `unmanaged:` — left alone
 
 
 class ClientState(BaseModel):

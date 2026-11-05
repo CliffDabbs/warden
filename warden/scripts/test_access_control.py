@@ -99,27 +99,34 @@ def main() -> int:
 
     # ── 1. anyone may look ───────────────────────────────────────────────────
     head("signed out: the status is public")
-    for path in ("/api/state", "/api/status", "/api/config", "/api/audit", "/api/rules",
-                 "/api/devices", "/api/sources", "/api/signals", "/api/actions/quick"):
+    for path in ("/api/state", "/api/status", "/api/config", "/api/audit", "/api/automations",
+                 "/api/sources", "/api/signals", "/api/actions/quick"):
         r = client.get(path)
         check(r.status_code == 200, f"GET {path} is open", f"got {r.status_code}")
+    # Since 2026-11-04 the Devices page carries MAC addresses and every unknown address
+    # with what it streams — the Attempts page's sensitivity, so the same treatment.
+    for path in ("/api/devices", "/api/actions/reset"):
+        r = client.get(path)
+        check(r.status_code == 401, f"GET {path} needs a parent", f"got {r.status_code}")
     r = client.get("/")
     check(r.status_code == 200, "GET / serves the dashboard to a signed-out visitor",
           f"got {r.status_code}")
     cfg = client.get("/api/config").json()["auth"]
     check(cfg == {"enabled": True, "public_view": True, "user": None,
-                  "can_control": False, "accounts": 2},
+                  "can_control": False, "can_run": False, "role": "viewer",
+                  "accounts": 2},
           "/api/config tells the SPA it is read-only", repr(cfg))
 
     # ── 2. …and may change nothing at all ────────────────────────────────────
     head("signed out: every mutating route refuses")
-    # There is exactly one deliberate exception, and it is pinned here rather than
-    # skipped: the Numbers page records a child's practice and he has no account. If
-    # someone adds a second entry to _PUBLIC_WRITE, this fails and they have to come
-    # and say why — which is the whole point of sweeping the routes in the first place.
-    check(_PUBLIC_WRITE == {"/api/practice/attempt"},
-          "the public-write list is still just the child's practice page",
-          f"got {sorted(_PUBLIC_WRITE)}")
+    # There are exactly two deliberate exceptions, pinned here rather than skipped: the
+    # Numbers page records a child's practice, and has his "check now" button, and he
+    # has no account. If someone adds a third entry to _PUBLIC_WRITE, this fails and
+    # they have to come and say why — which is the whole point of sweeping the routes
+    # in the first place. (2026-10-28: check-now — it decides nothing, see checknow.py.)
+    check(_PUBLIC_WRITE == {"/api/practice/attempt", "/api/practice/check-now"},
+          "the public-write list is still just the child's practice page and his "
+          "check-now button", f"got {sorted(_PUBLIC_WRITE)}")
     routes = [r for r in mutating_routes(app) if r[1] not in _PUBLIC_WRITE]
     check(len(routes) >= 15, f"swept {len(routes)} mutating routes off the app itself")
     for method, path in routes:
@@ -147,6 +154,56 @@ def main() -> int:
     check(after == before, "…and the day's tally does not move",
           f"{before} -> {after}")
 
+    head("signed out: \"check now\" looks, and asserts nothing")
+    r = client.post("/api/practice/check-now", json={"answer": True, "applied": True})
+    check(r.status_code == 200, "a signed-out child may press check-now",
+          f"got {r.status_code} {r.text[:120]}")
+    check(r.json().get("rules") == [] and r.json().get("refreshed") == [],
+          "…which, with no rule watching his work, wakes nothing and scrapes nothing — "
+          "whatever the body says", r.text[:200])
+
+    head("a kid account: may press Run, and nothing else")
+    # Luke needs to make Warden go and re-read Atom after he has done his work. He does
+    # not need the switches, and the sweep below is what stops the role quietly growing:
+    # every mutating route is tried AS the kid, and anything that answers must be one of
+    # the two Run routes by name.
+    kid_env = dict(os.environ)
+    os.environ["WARDEN_KIDS"] = "luke:kidpw"
+    kid_app = build_app()
+    # Errors from the handlers are not the point here — only whether the GATE refused.
+    # The sweep uses a placeholder id, so reaching a Run route raises "unknown source";
+    # that is a pass, not a failure, so let it come back as a 500 rather than re-raise.
+    kid_client = TestClient(kid_app, raise_server_exceptions=False)
+    kid_auth = kid_app.state.ctx.auth
+    kid_cookie = {"Cookie": f"{COOKIE}={kid_auth.make_token('luke')}"}
+    parent_cookie = {"Cookie": f"{COOKIE}={kid_auth.make_token('cliff')}"}
+
+    cfg = kid_client.get("/api/config", headers=kid_cookie).json()["auth"]
+    check(cfg["role"] == "kid" and cfg["can_run"] is True and cfg["can_control"] is False,
+          "a kid is told it is a kid: may run, may not control", repr(cfg))
+    check(kid_client.get("/api/config", headers=parent_cookie).json()["auth"]["role"]
+          == "parent", "…and a parent account is still a parent")
+
+    allowed, refused = [], []
+    for method, path in mutating_routes(kid_app):
+        if path in _PUBLIC_WRITE:
+            continue
+        r = kid_client.request(method, path, headers=kid_cookie, json={})
+        (allowed if r.status_code != 401 else refused).append(f"{method} {path}")
+    check(sorted(allowed) == ["POST /api/automations/x/run", "POST /api/handwriting/poll",
+                              "POST /api/sources/x/run"],
+          f"of {len(allowed) + len(refused)} mutating routes, a kid may reach exactly "
+          f"the two Run ones and \"look for my handwriting page now\"",
+          f"reachable: {sorted(allowed)}")
+    for path in ("/api/llm", "/api/llm/1", "/api/attempts", "/api/handwriting/pages",
+                 "/api/handwriting/pages/1/image"):
+        check(kid_client.get(path, headers=kid_cookie).status_code == 401,
+              f"GET {path} stays shut to a kid")
+    check(kid_client.get("/api/state", headers=kid_cookie).status_code == 200,
+          "…but a kid still sees everything a viewer sees")
+    os.environ.clear()
+    os.environ.update(kid_env)
+
     head("signed out: the gate does not depend on the router")
     # The router only matches uppercase methods, so a lowercase verb would 405 anyway —
     # but the gate must refuse it on its own terms, not by luck of the routing table.
@@ -158,7 +215,7 @@ def main() -> int:
           f"got {r.status_code}")
 
     head("signed out: reads that are not status stay shut")
-    for path in ("/api/llm", "/api/llm/1", "/api/hosts/nas/discover"):
+    for path in ("/api/llm", "/api/llm/1", "/api/hosts/nas/discover", "/api/attempts"):
         r = client.get(path)
         check(r.status_code == 401, f"GET {path} -> 401", f"got {r.status_code}")
 
@@ -214,6 +271,9 @@ def main() -> int:
 
     r = client.get("/api/llm")
     check(r.status_code == 200, "GET /api/llm opens up once signed in", f"got {r.status_code}")
+    r = client.get("/api/attempts")
+    check(r.status_code == 200, "…and so does GET /api/attempts (who tried what)",
+          f"got {r.status_code}")
 
     # ── 5. the protection kill-switch ────────────────────────────────────────
     head("signed in: the reason gate still stands on top of the login")

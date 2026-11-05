@@ -82,8 +82,9 @@ Two things to know about port 80:
 | **Dashboard** | The switches. Toggle a service (YouTube, Netflix…) per group, or a whole group at once. Changes hit AdGuard immediately. Above them, **Whole-house services** — see §7. |
 | **Reminders** | The school day: is there school tomorrow, what does Luke need to take, what's he having for lunch, is he booked into clubs, which forms are outstanding. See §2a. |
 | **Numbers** | Handwriting practice for Luke: a number read out in words, drawn digit by digit with the mouse, checked for digits written back to front. See §2b. |
-| **Devices** | Every device AdGuard knows about. Unblock one for 2h/4h/24h/forever without touching its group. |
-| **Rules** | Write, preview, enable/disable and delete rules. Shows each rule's compiled form and, for dynamic rules, the reason behind its last decision. |
+| **Devices** | Who is where. Each managed device with its switches one by one (unblock **one service on one device** until the 8pm reset, or for 2 hours); its MAC address and hostname, and a warning if it isn't where AdGuard thinks; and everything else on the network, **to sort**. Parents only. See §2e. |
+| **Attempts** | Who tried what: every device that looked up YouTube, Netflix, TikTok, Roblox… — blocked or let through, and when — plus every device on the network, what it looks like, and the ones that never ask AdGuard at all. Parents only. See §2c. |
+| **Rules** | Write, test, enable/disable and delete rules. Each card shows its three parts and the latest decision under each: when it looks next, what it last answered and why, and what it last did. |
 | **Sources** | Atom, Weduc and ParentPay: last run, next run, health. **Run live** fetches for real; **Fixtures** runs the offline sample. The **Signals** panel at the bottom shows every signal's live value and lets you push one by hand. |
 | **Activity** | Every action taken, who or what caused it, and why. This is where you look when something changed unexpectedly. |
 | **About** | Which AdGuard mode and which LLM backend are active, who can change things, and where you sign in or out. |
@@ -93,8 +94,14 @@ doesn't mean stale: the page falls back to polling every five seconds and reconn
 own, so a reload is only worth it if it stays grey. (It's hidden on narrow screens.)
 
 A switch can also read **mixed · blocked on N devices** — some devices in the group block it
-and some don't, usually because one has a timed unblock from the Devices tab. The toggle is
-drawn *off* in that state deliberately, so one tap means "allow it everywhere".
+and some don't, usually because one has a service unblocked by hand from the Devices tab
+(its chip under the group shows ✋ and which). The toggle is drawn *off* in that state
+deliberately, so one tap means "allow it everywhere".
+
+**Reset to the rules** (with the quick actions) takes every manual control away at once —
+hand-set switches, device unblocks, quick-action timers — and puts each switch back to the
+rules' last decision about it. It shows exactly what it will clear and change before it
+does anything. See §2e.
 
 ---
 
@@ -193,16 +200,35 @@ different class. Anything else is dropped rather than shown as a maybe.
 
 ---
 
-## 2b. Numbers — handwriting practice
+## 2b. Numbers and writing — handwriting practice
 
 The one page meant for Luke rather than for you. It shows a number **in words** —
 *"three thousand, five hundred and seventy-two"* — and he writes it into the boxes with
 the mouse, one digit per box. Numbers run from **100 to 99999** — three, four or five
 digits — and most of what he writes is **2, 3, 5 or 7**, the ones he reverses.
 
-**Check it** marks each box. A digit that came out back to front is shown in red with the
-correct form animating beside it — *"Your 3 is back to front — start at the top left and
-curl both bumps out to the right"* — and then it moves on to a new number.
+**Check it** marks each box. A digit that came out back to front is shown in red, labelled
+**back to front** under the box, with the correct form animating beside it — *"Your 3 is
+back to front — start at the top left and curl both bumps out to the right"* — and then it
+moves on to a new number.
+
+### What he actually gets marked down for
+
+Warden is not marking his handwriting. It exists because he turns **2, 3, 5 and 7** round,
+so that is nearly all it judges:
+
+| | |
+| --- | --- |
+| A **2, 3, 5 or 7 written back to front** | ✗ — this is the whole point of the page |
+| A **2, 3, 5 or 7 it genuinely cannot read** | ✗ — it cannot call correct what it cannot read |
+| A **0, 1, 4, 6, 8 or 9 written back to front** | ✓ — noted in the record, but not his problem to fix today |
+| A **0, 1, 4, 6, 8 or 9 that is messy** | ✓ — if it could be that digit, it passes |
+| An **empty box** | ✗ — on any digit; that is a missing answer, not untidy handwriting |
+| A **different digit**, clearly written | ✗ — on any digit; he heard the number and wrote something else |
+
+A reversed 9 still shows up in the audit as `facing: mirrored`, with a line saying why it
+was let through — so *"his 9s are starting to turn round too"* is a question you can still
+answer, without him ever having been marked down for one.
 
 ### Sometimes it won't tell him which one
 
@@ -234,30 +260,67 @@ different line for it: *"You found it!"* rather than *"Yes!"*. The score strip s
 and the only write Warden accepts without an account. Nothing it records can move a
 switch by itself.
 
-### Wiring it to screen time
+### The day's three: Atom, numbers, a handwriting page
 
-Each attempt is recorded, and the day's totals are published as signals you can write
-rules against:
+Screens wait for **all three** of Luke's daily pieces of work:
+
+1. **Atom**: on track for the week (the existing rule's judgement).
+2. **Numbers**: five written correctly today on this page (`practice.daily_target` in
+   `config/warden.yaml`), corrections included.
+3. **A handwriting page, every other day**: the day's passage copied out by hand, **with
+   today's date at the top**, scanned on the scanner (see
+   [2d](#2d-the-handwriting-page--scanned)). A page that counts today covers tomorrow too.
+
+The top of the Numbers and writing tab shows the three as a strip, e.g. `Atom ✓ · Numbers 3 of 5 ·
+Writing page: I can't see a date at the top`. That strip is the only place Luke finds out
+why a scanned page didn't count, because the scanner itself says nothing. It is a guide, not the decision:
+whether screens come on is the rule's call, and the rule judges Atom on the week's pace.
+
+**"I've done my work — check now"** (since 28 Oct 2026). Under the strip, while a rule is
+waiting on his work, Luke gets a button. Without it he'd finish his last Atom island at
+9:52 and wait until 10:00 for anything to happen: the hourly poll brings the island in,
+and the rule's next look acts on it. Pressing it makes Warden re-read Atom
+(`practice.check_refresh`), look in the scanner folder, and then wake the rules waiting
+on him. It shows him the rule's own answer: "All done — screens are coming on!", or
+"Not yet." with the rule's reason. It needs no account and it can't award anything:
+
+* It only wakes rules that are **watching his facts right now**, which is the planner's
+  call. seed-3 watches between its first look and 7pm, and stops once he's done for the
+  day. So the button brings a look forward but never adds one: after 7pm, or before the
+  4pm first look on a school day, it isn't offered. The strip says when Warden looks
+  next instead. Timed rules like the 8pm switch-off are never woken by it.
+* The rule decides exactly as at its next look, and acts only if its answer has
+  **changed**, the same as when a watched fact changes. A press can't re-apply something
+  a parent has since undone.
+* One press per two minutes (`practice.check_cooldown_seconds`). A press inside that gets
+  the last answer back. A press with no new data costs no model call, because the
+  verdict is cached.
+
+In the Activity feed it shows as `practice:luke · check_now`, and the rule's evaluation
+as fired by `asked:luke`.
+
+Until 17 Oct 2026, ten numbers *bought an hour of YouTube on his laptop* by themselves,
+Atom or no Atom. That is gone. The numbers are now a gate, not a purchase, and
+nothing is metered by the hour. The rule reads one bool for them:
+
+### Wiring it to screen time
 
 | Signal | |
 | --- | --- |
+| `practice.luke.numbers_done_today` | **The gate**: he has written the day's target correctly |
 | `practice.luke.numbers_right_today` | Numbers written correctly today, **including ones he spotted and fixed himself** |
-| `practice.luke.numbers_first_time_today` | Numbers right on the first go, no correction — the stricter count |
+| `practice.luke.numbers_first_time_today` | Numbers right on the first go, no correction (the stricter count) |
 | `practice.luke.numbers_tried_today` | Numbers attempted, right or wrong |
 | `practice.luke.reversals_today` | Digits written back to front today (still counted after he fixes them) |
 
-So the rule you will eventually want is just English, in the Rules tab:
-
-> "Block YouTube and Netflix for the kids until Luke has written ten numbers correctly
-> today."
-
-…or, if you want to make him earn it clean:
-
-> "…until Luke has written ten numbers right first time today."
+The rule that uses them is seed-3 in the Rules tab ("Screens follow Luke's daily work").
+Its condition names all three: on track with Atom, `numbers_done_today`, and
+`handwriting.luke.up_to_date`. Its trigger asks it to also look as soon as either of
+those two changes. Rules only wake on signals they watch, so without that line
+screens would wait for the next hourly look.
 
 These count **numbers, not checks**: a number he got wrong and then corrected is one
-number tried and one number right, not two of each. They reset at local midnight. Nothing
-is wired to screen time until you write the rule — the page only keeps score.
+number tried and one number right, not two of each. They reset at local midnight.
 
 ### Why it said that — the audit
 
@@ -288,155 +351,386 @@ come back.
 
 ---
 
+## 2d. The handwriting page — scanned
+
+**Every other day** (agreed with Luke, 19 Oct), Luke copies out the passage shown on
+the Numbers and writing tab, **today's date at the top**, and scans it. The scanner saves it to the
+NAS's Scans share; Warden notices within a minute, reads it with Claude vision, and
+decides whether it counts. The decision is made in code, from what the model read.
+
+**For now, only the date decides** (`handwriting.writing_decides: false`, since 19 Oct:
+"we shouldn't be scoring the passage at this point… the fact it's done is enough for
+now"). A page with today's date at the top counts. The writing is still read and
+measured, and each page in the parent list says what the checks found, e.g. "writing not
+checked for now — 12 words written, the passage has 48; 20% of the passage recognised".
+Luke is told nothing about it. The same goes for the **comprehension question** (below):
+marked and shown, deciding nothing, unless `handwriting.question_decides: true`. Set `writing_decides: true` to make the writing checks
+below count again; on the next start-up, today's pages are re-decided under the new
+setting.
+
+These **always** decide:
+
+| Check | Fails as | Luke is told |
+| --- | --- | --- |
+| A date is written | `date_missing` | "I can't see a date at the top…" |
+| It's **today's** date (day first, as written in England; year optional; `17/10`, `17th October`, `Saturday 17.10.26` all fine) | `date_wrong` | "The date says "16th October", but today is Saturday 17 October…" (the year is named when only the year is wrong) |
+| It's at the top: on one of the first `date_within_lines` (2) lines | `date_not_at_top` | "The date needs to go at the top of the page." |
+
+These decide **only with `writing_decides: true`** (otherwise they're the parent note):
+
+| Check | Fails as | Luke is told |
+| --- | --- | --- |
+| It's handwriting at all | `not_handwriting` | "That doesn't look like a page of handwriting." |
+| **Copy mode** (the default since 19 Oct): at least 80% of the passage's words written. **Unreadable words still count** | `too_little` | "That's 12 words; the passage has 30. Copy all of it…" |
+| **Copy mode**: at least half the passage recognisably there, in order. This is not a spelling or neatness mark: it tells "copied the passage" from "wrote his name 29 times", which is what the first real page was | `not_passage` | "That doesn't look like today's passage…" |
+| **Free mode**: at least `min_words` (20) words under the date | `too_little` | "That's 12 words; write at least 20…" |
+| **Free mode**: not the same word over and over | `same_words` | "Write sentences, not the same word over and over." |
+| **Free mode**: not the same writing as a page that counted on an earlier day | `repeat` | "This is the same writing as the page from Thursday…" |
+
+"Today" is the day **Warden first saw the file**, not the file's timestamp, because a
+scanner's clock is whatever someone last set it to. Rescanning is fine; any one page
+that counts is enough for the day.
+
+**Every other day** (`every_days: 2`). The gate is `handwriting.luke.up_to_date`: true on a
+day a page counted, **and on the day after**. So Monday's page covers Tuesday, and he is
+due again Wednesday. A page on a day off moves the next one along a day. The strip says
+which: "page done, next one Wednesday", or "not needed today, next one tomorrow".
+`every_days: 1` makes it daily again.
+
+**The passages are written by the model** (`task.writer: model`, from 29 Oct 2026),
+one per writing day, **a word longer each time**. The first is 40 words
+(`start_words`, on `start_day`), and every writing day that counts after that adds
+`grow_words` (1). There's no ceiling, as agreed: "let's not artificially cap it".
+Missed days don't grow it. That's about half a line a week at every other day: roughly
+68 words by Christmas and 115 by Easter. Each passage is written once, the first time
+it's needed (normally the night before), and then **kept**. It can't change under him
+mid-day, and his page is checked against the text he was shown. Code checks the length
+(within a tenth of the target, or the model is asked again), so day-to-day wobble can't
+undo the climb. The passage list in `config/passages.txt` (32 originals, about 40 words
+each) is now the model's style guide, and the **fallback**: if the model can't be
+reached when a passage is needed, the next one from the list is used and kept, with no
+question that day. `writer: file` goes back to the list. Signed in, the Numbers tab
+shows a parent the current passage: its number, length, who wrote it, its question and
+the answer.
+
+**The comprehension question.** Each model-written passage comes with one question about
+something stated plainly in it, shown under the passage: "Then answer this underneath —
+start with 'Answer:'". He writes his answer under his copy, and the same scan carries it.
+The page reader returns the answer separately from the copy, still without being told
+the question. **Code marks it** against the accepted answers the model listed when it
+wrote the passage. Spelling is forgiven ("beetels" for beetles, "thre" for three), but a
+different number or a different thing isn't, and "the/a/an" are ignored. After his page
+is in, the strip tells him "And you got the question right!", or which answer it
+wanted. Parents see the mark and what he wrote on each page. For now it **decides
+nothing** (`question_decides: false`). Set it true and a missing answer
+(`answer_missing`) or a wrong one (`answer_wrong`) stops the page counting, and he is
+told to fix it and rescan.
+
+Warden moves to the next passage after each writing day that counts, not by date, so a
+missed day never skips one. A tip worth passing on: **write the date
+in words** ("Monday 19th October"). On his first page the model read his "19" as "10",
+because his 9 looks like a q, and digits are exactly what he turns round.
+
+**Legibility is recorded, never a gate.** The model writes `[?]` for each word it can't
+read with confidence, and legibility is the share it could read. It shows on each page and
+as `handwriting.luke.legibility_today`. It is a model's reading of a seven-year-old's
+hand, so read it as a trend, not a mark. In copy mode (the current setting) it is instead
+the share of the passage Warden could read back from his page, a firmer measure.
+
+### When Warden can't decide, you do
+
+With no API key or a failed read, the page **does not count yet**. It waits for a parent
+("Waiting for a grown-up to look at it"), and Warden reads it again by itself every ten
+minutes, up to three times; a read cut off by a restart is picked up again too. A scan
+that won't open, a missing date or a date Warden reads as another day is a verdict,
+not a wait: Luke is told why and can rescan, and you can still press Count it. Signed in
+as a parent,
+the Numbers and writing tab lists every scanned page from the last fortnight. Each shows the scan,
+what was read, the verdict, and three buttons:
+
+* **Count it**: overrules Warden, for instance when the model missed a date that is plainly there.
+* **Doesn't count**: asks why; Luke sees your reason.
+* **Read again**: re-reads the stored scan (after fixing the API key, say).
+
+Your decision is final for that page until someone presses Read again. The pages and
+transcripts are **parents only**; Luke's strip says done-or-why-not and nothing else.
+
+### Setting it up
+
+In `config/warden.yaml` under `handwriting:`:
+
+* `inbox`: where the scanner saves. Either a folder Warden can see, or
+  `smb://host/share/folder` (e.g. `smb://10.7.11.21/scans/luke`), read directly over SMB
+  with `SCAN_SHARE_USER` / `SCAN_SHARE_PASS` from `.env`. Give it a **read-only** account;
+  Warden never writes to the share. It is read in-process rather than mounted into the
+  container on purpose: a mount that fails stops the container starting, whereas here a
+  NAS that's down is just a line on the page.
+* Anything **already in the folder the first time Warden watches it** is skipped, not
+  read and not counted, so pointing it at a folder full of old scans costs nothing.
+* `task.kind: copy` (current) sets a passage and shows it in the strip; `copy_share` and
+  `copy_match` are the two thresholds above. `free` means he writes whatever he likes,
+  with the same-word and repeat checks.
+* `task.writer: model` (current) has the model write each passage: `start_day`,
+  `start_words` and `grow_words` set the length, and `question: true` adds the question.
+  `writer: file` uses `task.passages_file` (+ `task.passages`) in turn. The model is
+  `WARDEN_EVAL_MODEL`; it's one short call per writing day.
+* `question_decides`: whether the answer to the question can stop a page counting.
+* `WARDEN_VISION_MODEL` in `.env` picks the model that reads the page (blank = the judge
+  model, then `WARDEN_EVAL_MODEL`, then `WARDEN_LLM_MODEL`). A child's handwriting is hard reading; it's one call a
+  page, so a strong model costs pennies a week.
+
+Signals: `handwriting.luke.up_to_date` (the gate), `.page_due_today`, `.page_done_today`,
+`.pages_today`, `.legibility_today`, `.page_problem`. They roll over at local midnight.
+
+## 2e. Devices — who is where, one service at a time
+
+Rethought on 4 Nov 2026, after a fortnight of "unblocking the TV doesn't work". It hadn't
+been the switches. **On 22 Oct the Samsung TV was given the address AdGuard had down as
+Luke's laptop's WiFi** (10.7.11.151), so from then on the TV got the *kids'* rules, and the
+"Living Room TV" entry pointed at an address nothing used. Unblocking the TV did nothing;
+it only seemed to work when something had already unblocked the kids ("Disney+
+everywhere"). Warden noticed none of it. The query log shows it plainly: .151 stopped
+looking like a Windows laptop and started phoning Samsung's TV servers on the 22nd. Fixed
+the same day (the TV is .151 in AdGuard, the laptop only .54), and this page exists so it
+can't go unseen again.
+
+### One service on one device
+
+Each managed device shows its switches. A blocked one offers **until 8pm** or **2h**:
+"Disney+ on the Living Room TV", not everything on it.
+
+* While it stands, group writes leave exactly that service on exactly that device alone;
+  the device's other services follow the group as usual.
+* **Until 8pm** ends when the next scheduled rule resets that switch — the 8pm switch-off
+  — exactly like a hand-set switch (a 04:00 safety net covers a group no schedule ever
+  touches). **2h** ends on its own clock.
+* When it ends on its clock, the device goes back **in line with its group**, not simply
+  blocked: a 2-hour unblock that runs out at 10pm, while streaming is on for everyone,
+  doesn't block the one device. In line means a hand-set switch on the group if there is
+  one, else what the group's other devices have, else the rules' last word, else blocked.
+* **re-block** ends one early; **Re-block all** ends a device's; **Everything until 8pm**
+  unblocks all of a device's switches.
+
+There is no "forever" any more. The Shield sat on a forever unblock for three weeks
+without anyone noticing, which is also why the TV switches read "mixed" all day.
+
+### The Shield: always allowed
+
+`unmanaged: ["Shield"]` in `config/warden.yaml`. Warden never writes it — not the 8pm
+switch-off, not Reset, not a tag — so it stays allowed. It's listed under "Known to
+AdGuard, not managed" as **always allowed**. Take it out of that list to bring it back
+under the TV rules.
+
+### Reset
+
+**Reset to the rules** clears every manual control — hand-set switches (holds), device
+unblocks and pending quick-action timers — and then sets each managed device's services to
+**the rules' last word**: for each switch, the most recent decision an enabled rule made
+about it, replayed from the rules' own records (the last four days). At 10am that's
+seed-3's "keep everything blocked"; at 10pm it's the 8pm switch-off, then 9:15pm's
+streaming on. A disabled rule's old decisions don't count. A switch no rule has decided
+lately is left as it is, and the confirmation says so. The Plex server is left alone (its
+hold is cleared, nothing more) — it's the whole house's. The confirmation is the server's
+own preview, and the whole thing is one line in Activity.
+
+### Following devices when their address changes — no static IPs
+
+AdGuard knows a device only by its IP, and DHCP moves IPs. Warden can follow a device by
+something that doesn't move — its **MAC address** — by reading pfSense's DHCP leases (and
+its ARP table, for anything with a fixed address) every five minutes:
+
+* Each managed device is bound to its MAC(s) the first time it's seen. When a MAC turns up
+  at a new address, Warden rewrites that device's address in AdGuard and says so in
+  Activity: *Living Room TV: 10.7.11.155 → 10.7.11.151 (followed by MAC …)*.
+* A device's address is set to exactly where its MACs are — an old address nobody holds
+  isn't kept "just in case", because whoever gets it next would inherit the rules.
+* An address another device Warden follows still claims is taken from it (the lease says
+  it moved on). One claimed by an AdGuard client Warden *doesn't* follow is never
+  overwritten: it's a warning with a button instead.
+* A second network adapter announcing the same distinctive hostname (Luke's laptop on WiFi
+  as well as its dock) is adopted. A generic one ("iphone", "samsung") proves nothing and
+  isn't.
+* Phones and tablets often use a **private Wi-Fi address** (shown as such). It's stable
+  per network unless the device is set to rotate it.
+
+**One-time setup** (until then the page says "warnings only", and why):
+
+1. pfSense → System → Advanced → *Secure Shell* on.
+2. pfSense → System → User Manager → add a user, e.g. `warden`, with the privilege
+   **User - System: Shell account access**.
+3. `.env`: `PFSENSE_SSH_USER=warden` and `PFSENSE_SSH_PASS=…`, then restart Warden.
+
+Warden only ever runs one command there: print the lease files and `arp -an`. It
+understands both of pfSense's DHCP servers (ISC, and Kea since 2.7).
+
+### Warnings — even without pfSense
+
+From the query log, for every managed device:
+
+* **gone quiet**: no DNS at any of its addresses for 48 hours (`network.silent_hours`) —
+  usually it has moved somewhere Warden doesn't know. If its hostname now answers at
+  another address, the warning offers **It's at … — move it**.
+* **looks different**: one of its addresses now looks like a different kind of device from
+  the one bound there — the Windows laptop's address phoning Samsung's TV servers is
+  exactly the 22 Oct failure.
+* **couldn't follow**: it moved, but the new address is claimed by another AdGuard client.
+
+### To sort — bringing more devices under control
+
+Every address on the network that no AdGuard client names, with its hostname, what it looks
+like (TV, laptop, tablet, Echo…), what it has been streaming this week and when it was last
+seen — TVs, laptops and tablets first. Unknown devices stay **open** meanwhile (the
+household's choice): listed, not blocked.
+
+* **kids** / **tv**: bring it under control. Warden creates the AdGuard client with that
+  group's tag, binds it by MAC if it can, and lines it up with the group straight away.
+* **Leave alone**: off the list (remembered by MAC where known), with a note; **Undo**
+  under "Left alone".
+* AdGuard clients that exist but aren't in a group (the Quest, Cliff's devices, the
+  catch-all) are under "Known to AdGuard, not managed", with the same **kids** / **tv**
+  buttons — which give the existing client the group's tag.
+
+## 2c. Attempts — who tried what
+
+AdGuard's own Query Log can't answer "which devices have been trying YouTube?". On this
+network it kept about a minute of traffic — a 1000-row buffer in memory, thrown away whole
+every time its disk write failed — and it named every device in 10.7.11.0/26 after that one
+catch-all client. So Warden reads the log every 15 seconds and keeps **its own tally**, per
+device and per service, for 30 days. This tab is that tally. It needs a parent's sign-in:
+it is a record of what every device in the house has been looking up, and its "got through
+on a device Warden doesn't manage" rows are a list of how to get round the blocks.
+
+**Reading a row.** One row per device per service, newest first:
+
+- **N got through** (amber) — AdGuard answered; the app could reach the service.
+- **N blocked** (green) — a service block, one of your own rules, or parental filtering.
+- **N tracker** (grey) — an ad/tracker blocklist dropped the lookup. That is the service's
+  *telemetry* going nowhere (`nrdp26.logs.netflix.com`), **not** the service being blocked,
+  so it is never counted as a block.
+- The strip shows *when*: one cell per hour over 24 hours, one per day over 7 or 30 —
+  amber if anything got through, green if it was all blocked.
+- **unknown device** means AdGuard has no client of its own for that address, so nothing
+  Warden switches applies to it. A row that got through on one has an amber edge.
+
+Counts are **DNS lookups, not minutes watched**. One app opening is several lookups, and a
+TV's home screen fetches things nobody chose to watch. Read them as "this device was
+reaching for YouTube at 21:00", not as a stopwatch. Background lookups that only *look* like
+a service are left out: an iPhone updating apps (the App Store lives under Apple Streaming's
+domains), Edge and Office fetching their settings from `skype.com` and `teams.microsoft.com`,
+Windows' Game Bar signing in to Xbox Live, and the advertising pixels websites embed — a
+browser visiting a shop is not someone using TikTok. If something else shows up as an attempt
+nobody made, add its hostname to `querylog.ignore_hosts`.
+
+**Every device that asked AdGuard** lists every address, with AdGuard's own count for today
+and a **looks like** guess from what it looks up — a Samsung TV phones
+`samsungcloudsolution.com`, an Echo phones `amazonalexa.com`, a Fire tablet checks
+`tabletcaptiveportal.com`, anything playing Netflix on a TV or box announces itself as
+`nrdpNN`. **tries its own DNS** (red) means it looked up a public encrypted-DNS resolver
+like `dns.google` — the first step of sending its lookups somewhere AdGuard never sees.
+The Fire tablet at 10.7.11.162 does exactly this.
+
+**On the network, but silent all day** lists addresses AdGuard knows (its client list, or a
+name it found by rDNS or ARP) that made no lookups in 24 hours. Switched off, asleep — or
+using a DNS server of their own. Chromecasts and Google TVs are known to try Google's
+8.8.8.8 directly. Anything that never asks AdGuard is invisible here **and unblockable**.
+
+**What to do about an unknown device.** Find it: pfSense → *Status → DHCP Leases* shows each
+address's hostname and maker. Give it a DHCP reservation so its address stays put, then add
+it in AdGuard as a client with that address and a tag — `user_child` puts it in the kids
+group, `device_tv` in tv — and Warden manages it from the next read (see *Group
+membership*, §7). IP-based clients break if the address moves, which is why the reservation
+comes first (Luke's laptop has two addresses for exactly this reason).
+
+**Closing the side doors — on the firewall, not in Warden.** DNS filtering only works for
+lookups that reach AdGuard. On pfSense's LAN tab, top to bottom, each for IPv4+IPv6 and
+TCP/UDP:
+
+1. **Pass** 10.7.11.29 → any, port 53 (AdGuard's own upstream).
+2. **Reject** LAN net → any, port 53.
+3. **Reject** LAN net → any, port 853 (DNS-over-TLS/QUIC — Android's "Private DNS").
+4. Optionally **reject** port 443 to an alias of the public DoH resolvers (8.8.8.8,
+   8.8.4.4, 1.1.1.1, 1.0.0.1, 9.9.9.9, 149.112.112.112, 208.67.222.222, 208.67.220.220 and
+   their IPv6 twins).
+
+Reject rather than block, so a device falls back to AdGuard at once instead of timing out.
+Reject rather than *redirect*: AdGuard sits on the same subnet as the devices, so a NAT
+redirect only works if pfSense also rewrites the source address — and then every redirected
+lookup reaches AdGuard from pfSense, the device's own address is lost, and its per-device
+blocks stop applying. Also check that pfSense isn't handing out *itself* as an IPv6 DNS
+server (Router Advertisements / DHCPv6): Apple devices prefer IPv6 DNS when offered it.
+Once the rules are in, the silent list should shrink as devices fall back to AdGuard.
+
+**Coverage.** The banner says when counting started and when it last read the log. Nothing
+before the start is known. If AdGuard drops rows before Warden reads them it says **Missed
+about N min** — an empty stretch there means *unknown*, not *quiet*. It also warns when
+AdGuard isn't saving its own log (its disk), when its **ignored-domains list is switched
+off** (there's a tick-box next to the list — saving the list alone doesn't enable it), and
+when it anonymises addresses (then nothing can be told apart per device). Settings are the
+`querylog:` block in `warden.yaml` (§8); a restart applies them.
+
 ## 3. Writing rules
 
-Type plain English into **Rules**. You get a live compiled preview before saving.
+Every rule has three boxes in the **Rules** tab:
 
-Warden sorts every rule into one of two kinds, automatically:
+- **WHEN** — when to look. "At 20:00 every day", or in words: "on school days first look at
+  4pm, then hourly until 7pm, and stop once he is on track".
+- **IF** — what must be true. "Always" when there is no condition (the 8pm switch-off), or in
+  words: "Luke is on track with his Atom learning. On track means…".
+- **THEN / OTHERWISE** — what that changes. Picked ("block: kids, tv") or in words
+  ("switch everything back on for the kids group and the TVs").
 
-**Deterministic (⏰)** — pure time-and-action. Runs on an exact cron schedule. No LLM, no
-cost, precise to the minute.
+Each box can be **written** or **picked**. A picked box runs in code: exact and free. A
+written box is read by the model **every time the rule fires**, never frozen when you save,
+so "on track" is judged against this week's target and "school day" against the real
+calendar.
 
-> "At 8pm every day, disable all kids devices"
-> "Block Netflix for the kids on school nights at 9pm"
+The quickest start is **Describe a rule**: type one sentence and press *Split it*. Warden
+fills the three boxes as a draft. Check them, fix anything, then save. Nothing is saved or
+switched on until you do.
 
-**Dynamic (🧠)** — anything that depends on live data: someone's progress, minutes,
-scores, outstanding work. These are judged by the LLM against the current state of play,
-and it may only pick from the switches that actually exist.
+### Test each box on its own
 
-> "Allow YouTube for the kids once Luke has done 30 minutes of Atom and no set work is outstanding"
+Every box has its own **Test** button, and nothing a Test decides is applied:
 
-A rule becomes dynamic if it mentions a person or words like *minutes, score, done,
-practice, forms, homework*. You can see which kind you got in the preview.
+- **Test trigger** — when it would look next, and which signals would wake it sooner.
+- **Test rule** — true / false / undecided right now, the reasoning, and the facts it used.
+- **Test outcome** — the exact switches that branch would set right now.
+- **Test the whole thing** — the full walk, applying nothing.
 
-### Dynamic rules schedule themselves
+**▶ Run now** on a card is the real thing: it fires the rule exactly as a scheduled look
+would, and changes AdGuard.
 
-**There is no fixed polling interval for a dynamic rule.** Write *when* to check into the
-rule alongside *what* to do, and each evaluation picks its own next wake-up:
+### Things worth knowing
 
-> "Block all streaming on the TVs and kids' tablets until Luke is on track for his Atom
-> learning. On track means Monday 1/7th complete, Tuesday 2/7ths, and so on. No need to
-> check while he's at school; on school days don't start checking until 4pm, then check
-> hourly until 7pm or until he's finished. At 8pm block all streaming again."
-
-That one rule carries a condition, a progressive weekly target, and a whole checking
-schedule. Warden asks the model for a `next_check_at` every time it evaluates, arms a
-one-shot job for exactly that moment, and shows it on the rule card ("next check today
-16:00") with the model's reasoning underneath.
-
-What follows from that:
-
-- **A future `next_check_at` means the rule is asleep, deliberately.** The clock doesn't
-  wake it — not the safety-net tick, not a source poll that brings back the same facts as
-  last time. That's what makes "no need to check while he's at school" actually hold.
-- **New data can wake it — but only if it was about to look.** A collection that genuinely
-  changes the state of play pulls a rule forward only when its own next check is already
-  within **two hours**. A rule that said "don't check again until tomorrow at 4pm" stays
-  asleep, because that instruction is the whole point of writing it. The early wake is for
-  the rule that is *waiting* on the data — checking hourly, next look minutes away — which
-  shouldn't sit on the answer to its own question.
-- **Evaluations wait for the data.** A rule's wake-up and the hourly poll are both anchored
-  to the hour, so before reading the world an evaluation waits for any collection that is
-  running or overdue (up to `WARDEN_COLLECT_WAIT_SEC`, default 180s, **per source** — and
-  sources collect one at a time, so three overdue at once is three times that). Otherwise the rule
-  would judge the *previous* hour's data and act a cadence late.
-- **A manual flip outranks the rules until the next scheduled reset.** Toggle a
-  switch, hit a quick action, or start/stop a whole-house service and that exact
-  control is **held**: dynamic rules and signal-fired rules leave it alone — a "not
-  on track" verdict spares held switches and says so in Activity ("left alone (set
-  by hand…)"), and the Dashboard badges them ✋ manual. The hold ends when a
-  *scheduled* rule (or a rule you press ▶ Run now on) writes the switch — the 8pm
-  switchoff is the daily reset — or at 4am as a fallback, whichever comes first. So
-  "Streaming on" at 2pm now really means *on until 8pm*, not *on until the next
-  hourly check*. (Per-device flips use the device-override system instead, which
-  even schedules respect.)
-- **"Evaluate now" always overrides it.** Use that to test, or when you've changed
-  something and don't want to wait. It also waits for any collection that is running or
-  overdue before judging — but it won't re-scrape data that is already current.
-- **Stale data stops everything.** If any enabled source's stored data isn't live — an
-  expired session, a portal that didn't answer — *every* dynamic rule is skipped for that
-  cycle, not just the ones that read that source. Switches are left exactly where they are
-  and Activity records *"refusing to act on non-live data"*. The Sources card shows a red
-  banner while that holds. Leaving the house as it is beats acting on last week's picture
-  of it.
-
-Editing a rule's text clears its schedule, because the text is what chose it.
-
-Guard rails: a wake-up is clamped to **no sooner than 5 minutes and no later than 7 days**,
-and if the model returns nothing usable it falls back to an hour. When a clamp bites, the
-rule card says so — e.g. asking to sleep until September during the summer holiday shows
-*"(clamped: asked to wake >7d out)"*, and the rule re-checks weekly instead.
+- **Guard or rule?** "Only on school days" usually means *don't look* on other days. That
+  is the trigger's **Only if (guard)** box, not the rule. Put it in the rule and every
+  weekend answers "no" and blocks the kids all day.
+- **Close what you open.** A rule with only a THEN that unblocks leaves things unblocked
+  when the answer turns false. Add an OTHERWISE if you meant it to close again (the
+  splitter warns you).
+- **Undecided never acts.** If data is missing, or a source isn't live (expired session,
+  portal down), the rule answers *undecided* or is refused, and nothing changes. Activity
+  says why.
+- **Waking up.** A written trigger names the signals it is waiting on (e.g. Luke's islands
+  today). When one of those changes, the rule looks at once; unrelated data never wakes it.
+  Every rule is re-planned daily at 00:05 and re-armed on restart.
+- **Data first.** A clock-driven look waits for a source collection that is running or
+  overdue (up to `WARDEN_COLLECT_WAIT_SEC`, default 180s) before reading the world.
+- **Manual flips.** Toggle a switch by hand and that switch is **held** ✋. Rules reacting
+  to data leave it alone. A clock rule (the 8pm switch-off) is the reset: it clears the
+  hold and writes. Failing that, the hold clears at 4am.
+- **Editing forgets the old decision.** Change the WHEN and its plan is re-made. Change the
+  IF and its last verdict is dropped. Change only the THEN and both are kept.
 
 ### School awareness
 
-Because the Weduc adapter reads the school's own calendar, dynamic rules know about term
-dates, INSET days and closures. The world state carries a day-by-day lookahead
-(`school.upcoming_days`) plus `school.next_school_day`, so "is Wednesday a school day?"
-is a lookup rather than a guess. A rule saying "only on school days" behaves correctly
-through half terms and INSET days without you maintaining a list of dates.
+Weduc gives the rules a day-by-day lookahead (`school.upcoming_days`,
+`school.next_school_day`) covering term dates, INSET days and closures, so "is Wednesday a
+school day?" is a lookup, not a guess.
 
 Note that a term *period* in Weduc runs to the end of its month — Summer Term is listed
 as ending 31 August even though the children break up in July — so Warden derives the real
 boundaries from the calendar's "End of Term" / "Term starts" events instead.
-
-### Read the warnings
-
-The compiler tells you what it assumed, and those notes are worth reading before you save.
-The ones it emits:
-
-- *"no time given; assuming 00:00"* — you said "every day" without an hour.
-- *"no group named; defaulting to 'kids'"* — you said "block YouTube" without saying for whom.
-- *"no schedule or signal trigger recognised; rule will only run manually"* — it saved, but
-  nothing will ever fire it. Usually a rephrase, not a bug in your intent.
-- *"this covers N separate moments…"* — see below.
-- *"evaluated on-the-fly by the LLM against live source data"* — the rule was judged dynamic
-  and the parser found no fixed allow/block in it, so there is nothing to preview.
-- *"the model could not compile this (…) — the built-in parser did instead"* — see below.
-
-The judgement the compiler **cannot** make for you is the one that bites most often: a rule
-that only ever *opens* a gate will leave it open. "Let the kids have Roblox on Saturday
-mornings until 11" allows within the window and never blocks outside it, so it needs a second
-rule to close it again. Nothing warns you about that; check it yourself.
-
-### When a compile goes wrong
-
-Two failure modes, both visible on the card:
-
-- **Several moments in one sentence** ("at 8pm block…, at 9.15pm unblock…") can't become one
-  cron trigger, so it stays as a single AI-evaluated rule with a warning saying how many
-  moments it covers. That works, but it costs an LLM call per check where two separate
-  deterministic rules would cost nothing.
-- **The model failed** — timeout, bad JSON, no backend. Warden falls back to the built-in
-  parser, which may well have understood less of your sentence, so it stamps a warning on the
-  rule and **caps its confidence at 0.5**. That cap is the tell: a rule showing 50% when you
-  expected more probably compiled down to a fraction of what you asked for.
-
-A **Recompile** button appears on any rule carrying an error or a warning. It re-runs the
-compile on the stored text unchanged — useful once you've fixed a missing API key.
-
-### Testing a rule safely
-
-**The buttons in the UI apply for real.** Both "▶ Run now" (deterministic) and "Evaluate
-now" (dynamic) execute immediately and change AdGuard — there is no dry-run button.
-
-The **Signals** panel at the bottom of Sources is the fastest safe-ish end-to-end test: it
-shows every signal's live value and lets you push one by hand. Flip `atom.luke.daily_complete`
-to true and the "allow YouTube" rule fires — for real, so do it knowingly.
-
-Dry run is available on the API only, and it's worth using before you trust a new rule:
-
-```powershell
-curl.exe -s -X POST http://localhost:8080/api/rules/seed-3/run `
-  -H "Content-Type: application/json" -d '{\"dry\":true}'
-```
-
-It reports the decision, the reasoning and the actions it *would* take, and changes
-nothing. Swap `seed-3` for the rule's id (visible in `GET /api/rules`).
-
-One caveat for AI rules: a dry run reads whatever is **already stored**. Unlike a real
-evaluation it doesn't wait for an in-flight collection, and it doesn't apply the
-refuse-on-stale-data guard — so it can show you a decision the real run would decline to
-make. Check the Sources card is green before trusting it.
 
 ---
 
@@ -516,13 +810,13 @@ the same place and Warden's own split doesn't override it.
 
 ### Seeing exactly what the model was asked
 
-Warden asks a model to do four things: compile a rule you typed, judge a dynamic rule
-against the current state of play, read the school messages for the Reminders page, and read
-the school newsletter. Each of those is a
+Warden asks a model to do a handful of things: plan, judge or resolve a written rule part,
+split a sentence into a rule, read the school messages for the Reminders page, and read the
+school newsletter. Each of those is a
 decision made in your house on a model's say-so, so each one is recorded in full.
 
-Every call puts a line in **Activity** — `llm_call`, with what it was for (`rule_eval:seed-3`,
-`rule_compile`, `reminders`), the model, the tokens in and out, and how long it took. The
+Every call puts a line in **Activity** — `llm_call`, with what it was for (`judge:seed-3`,
+`trigger:seed-3`, `outcome:seed-3`, `describe`, `reminders`), the model, the tokens in and out, and how long it took. The
 **prompt ⤢** button on that line opens the exchange:
 
 - **System prompt** — the instructions the model was given.
@@ -655,35 +949,26 @@ safer failure (you notice, instead of a stale revert firing at random later).
 
 `confirm: true` puts a confirmation dialog in front — worth it for clamps and resets.
 
-Quick actions create the same **manual holds** as individual toggles: the dynamic
-rules won't undo them, the next scheduled rule (8pm) resets them, and a timed
+Quick actions create the same **manual holds** as individual toggles: rules reacting to
+data won't undo them, the next clock rule (8pm) resets them, and a timed
 revert (`revert_after_minutes`) releases the hold itself when it restores things —
 unless you've re-flipped that switch by hand since, in which case your newer choice
 wins and the revert leaves it alone.
 
 ## 6. Cadence and cost
 
-- **Dynamic rules** wake themselves (§3). The `WARDEN_EVAL_INTERVAL_MIN` tick (currently
-  **60** minutes, at half past) is only a safety net for rules with no wake-up armed.
-- **Source refreshes** evaluate when they bring back something new — and even then only pull
-  a rule forward if its next check was already inside two hours. Unchanged data wakes nothing. So the extra cost is one round of
-  evaluations per real change — on a quiet day, none.
-- **Deterministic rules** run on their cron and cost nothing.
+- **Picked parts cost nothing.** A clock trigger, a picked rule and a picked outcome all run
+  in code.
+- **Written parts cost one small call each, per firing** — and less than that in practice:
+  a verdict is reused while its facts are unchanged (never past midnight), and a rule only
+  fires when its own plan or a signal it watches says so. Unrelated data wakes nothing.
+- The worked example (Luke's Atom rule) is idle during school, then hourly from 4pm to
+  7pm, stopping early once he is on track — a handful of calls a day. Pennies a month.
 
-Because rules sleep between their own chosen checks, cost tracks how often your rules ask
-to be checked rather than a fixed poll. The worked example above is idle all morning, then
-hourly from 4pm to 7pm — a handful of evaluations a day. Pennies a month.
-
-Two models, deliberately: compiling a rule uses the cheap one (`WARDEN_LLM_MODEL`, haiku by
-default), while *judging* a dynamic rule uses `WARDEN_EVAL_MODEL` (currently
-`claude-sonnet-5`) on a prompt of roughly 20k tokens — because that call also has to do the
-clock-and-term arithmetic to pick its own next wake-up, which is measurably harder than
-compiling and worth the stronger model.
-
-The eval tick is cron-anchored, so checks land at predictable wall-clock times and survive
-a restart, rather than drifting from whenever the process happened to start.
-
----
+One model per job: the trigger planner and outcome resolver use `WARDEN_LLM_MODEL` (haiku by
+default) unless `WARDEN_PLAN_MODEL` / `WARDEN_RESOLVE_MODEL` say otherwise; the **judge** uses
+`WARDEN_JUDGE_MODEL`, falling back to `WARDEN_EVAL_MODEL` (currently `claude-sonnet-5`),
+because judging a week of scraped progress is the genuinely hard call.
 
 ## 7. AdGuard modes
 
@@ -738,8 +1023,8 @@ It is deliberately kept apart from the per-group toggles, because **it applies t
 a stopped Plex is stopped for the whole house and anything mid-stream ends. So it asks for
 confirmation, and it takes a ✋ manual hold like any other switch.
 
-Rules can name it too — *"At 7am every day, start the Plex server"* compiles to a host-service
-action. Note that only an LLM backend can produce one; the built-in parser can't.
+Rules can name it too — a rule's outcome can pick *start/stop Plex server*, or say it in
+words ("start the Plex server"). The built-in parser can't produce one; pick it or use a backend.
 
 It needs `QNAP_SSH_USER` / `QNAP_SSH_PASS` in `.env`. Without them the card shows `?` for
 state rather than failing. If the start/stop commands are wrong for your NAS — Container
@@ -803,8 +1088,10 @@ not a device name somebody typed. Signing in is itself a line in the feed. The s
 cookie lasts about ten years: **once per device**, then never again.
 
 Things that stay shut to a signed-out viewer, beyond the controls: the **prompt ⤢**
-transcripts in Activity (they quote the school messages verbatim), and the SSH probe behind
-the Whole-house services card. The feed still shows *that* a model was called.
+transcripts in Activity (they quote the school messages verbatim), the SSH probe behind
+the Whole-house services card, and the **Attempts** tab — what every device has been looking
+up, and which ones get round the blocks, is a parent's business. A kid account can't read
+those either. The feed still shows *that* a model was called.
 
 A few practical notes:
 
@@ -832,9 +1119,9 @@ A few practical notes:
 | `WARDEN_LLM` | `api` (uses `ANTHROPIC_API_KEY`, billed) \| `cli` (reuses your Claude Code login, free) \| `auto` \| `off`. |
 | `ANTHROPIC_API_KEY` | Needed for `api`. |
 | `WARDEN_LLM_MODEL` | Defaults to `claude-haiku-4-5-20251001` — cheap and fast. |
-| `WARDEN_EVAL_INTERVAL_MIN` | Dynamic-rule tick, in minutes. |
-| `WARDEN_EVAL_MODEL` | Model for dynamic-rule evaluation only (currently `claude-sonnet-5`); blank = use `WARDEN_LLM_MODEL`. |
-| `WARDEN_COLLECT_WAIT_SEC` | How long an evaluation waits for a running or overdue source collection before deciding without it. Default 180 — **per source**. |
+| `WARDEN_EVAL_MODEL` | Model for judging a written rule (currently `claude-sonnet-5`); blank = use `WARDEN_LLM_MODEL`. |
+| `WARDEN_PLAN_MODEL` / `WARDEN_JUDGE_MODEL` / `WARDEN_RESOLVE_MODEL` | Per-part overrides for trigger / rule / outcome. Blank = the defaults above. |
+| `WARDEN_COLLECT_WAIT_SEC` | How long a rule's look waits for a running or overdue source collection before deciding without it. Default 180 — **per source**. |
 | `WARDEN_USERS` | The accounts allowed to **change** things: `cliff:pw1,claire:pw2`. The first colon splits (a password may contain colons, not commas). Empty = nobody signs in and everyone can change everything. |
 | `WARDEN_PASSWORD` | The older single account; still works, and adds one more. Empty = not used. |
 | `WARDEN_USERNAME` | The name for that one. Defaults to `admin`. |
@@ -842,6 +1129,7 @@ A few practical notes:
 | `WARDEN_SECRET` | Pins the cookie-signing key. Unset, it's derived from every password — so changing any one of them signs *everyone* out. Pinned, changing one password signs out only that person. |
 | `WEDUC_USERNAME` / `WEDUC_PASSWORD` | Weduc sign-in. Atom and ParentPay need no credentials here (§4). |
 | `QNAP_SSH_USER` / `QNAP_SSH_PASS` | SSH login for the whole-house services in §7. Unset = the card shows `?`. |
+| `PFSENSE_SSH_USER` / `PFSENSE_SSH_PASS` | Read-only pfSense shell account for the DHCP leases (§2e). Unset = devices aren't followed by MAC, only warned about. |
 | `WARDEN_CLAUDE_CLI` | Name of the `claude` binary for `WARDEN_LLM=cli`. Default `claude`. |
 | `WARDEN_HOST` / `WARDEN_PORT` / `WARDEN_DB` | Bind address, port and SQLite path. The container forces the DB to `/app/data/warden.db`. |
 | `WARDEN_TZ` | Schedules and "today" are interpreted in this zone. |
@@ -849,8 +1137,9 @@ A few practical notes:
 `WARDEN_LLM=auto` prefers the API key whenever one is present — so if you want the free
 CLI path locally, set `cli` explicitly rather than relying on `auto`.
 
-With `WARDEN_LLM=off` (or no backend available) **dynamic rules are skipped entirely** —
-they don't fail loudly, they just never fire. Deterministic rules carry on.
+With `WARDEN_LLM=off` (or no backend available) a **written** part can't be decided: its rule
+answers *undecided* and nothing changes, and the Rules tab says so in a banner. Picked rules
+carry on.
 
 ---
 
@@ -862,12 +1151,17 @@ they don't fail loudly, they just never fire. Deterministic rules carry on.
 | Sources shows "no saved Atom session" | Run the Atom login (§4). |
 | Atom says "session expired — re-run atom login" | Google session lapsed; re-run the login. |
 | A Weduc run fails: *"no live session; refusing to pass fixtures off as real"* | The session expired and couldn't be re-captured. Check `WEDUC_USERNAME`/`WEDUC_PASSWORD`, or run the login helper by hand if the portal is asking for a 2FA code. The last good data stays in place; it never substitutes fixtures for a failed live run. |
-| Every dynamic rule stopped firing at once | A source's data isn't live, so Warden is refusing to act on any of it (§3). Fix the source; the red banner on Sources names it. |
+| Rules reading a source all say *refused* | That source's data isn't live, so Warden won't judge on it (§3). Fix the source; the red banner on Sources names it. |
 | The Whole-house services card shows `?` | `QNAP_SSH_USER`/`QNAP_SSH_PASS` unset, or the NAS is unreachable (§7). |
-| A dynamic rule never fires | Is a backend configured? Dry-run it and read the reason — it usually tells you exactly which condition it couldn't confirm. |
-| A dynamic rule fires but does nothing | Idempotency: the switch is already where the rule wants it. Check Activity. |
-| Rule saved with the wrong meaning | Read the compiled preview and warnings; rephrase, or write it as two rules (one to open, one to close). |
+| A rule never fires | Press **Test trigger**: is a next look planned? Is a backend configured for written parts? |
+| A rule fires but does nothing | Its outcome resolved to switches already in place (`noop`), or it answered *undecided*. The card and Activity say which. |
+| Rule does the wrong thing | Test each box on its own to find the part that's wrong, and fix that box. |
 | Something changed and you don't know why | **Activity** tab — every action is logged with its cause and reasoning. |
+| Attempts says *AdGuard isn't saving its own log* | The AdGuard machine can't write its query log — almost always a full disk (it was, in Sep 2026, at 4 GB). Warden's own counts are unaffected while it keeps polling, but AdGuard is dropping rows each time its buffer fills, and if it can't write its log it probably can't save its settings either — a change made through its API then lasts only until AdGuard restarts. Free space, then restart AdGuard Home. |
+| Attempts shows *Missed about N min* | Rows left AdGuard's buffer before Warden read them — the disk problem above, or Warden was down. Nothing to fix in Warden. |
+| Attempts says *ignored-domains list is switched off* | In AdGuard → Settings → General → Logs configuration, tick the box next to the list. Saving the list doesn't turn it on. |
+| Attempts says *AdGuard isn't connected* | Warden is on the fake backend (§7); there's no log to read. |
+| A device you know is in use shows under *silent all day* | It isn't asking AdGuard — its own DNS server, DoH, or an IPv6 DNS server pfSense handed out. See §2c, *Closing the side doors*. |
 
 Server logs: `data\warden.log` if you started it with `run-warden.cmd` or a Scheduled Task;
 `data\server.log` and `data\server.err` if you used the `Start-Process` form in §1;
@@ -906,8 +1200,8 @@ answer. Everyone can still *see* the dashboard; that part is deliberate.
 
 **`scripts/smoke.py` mutates whatever it points at.** Its last step sets
 `kids/youtube = allowed` and never restores it. It runs the Atom source against fixtures
-(`live=false`), but a fixture run still pushes signals onto the live bus, which can make
-dynamic rules fire. Run it only against a
+(`live=false`), but a fixture run still pushes signals onto the live bus, which can wake
+rules watching those signals. Run it only against a
 throwaway fake-mode instance. In the terminal that runs the server:
 
 ```powershell

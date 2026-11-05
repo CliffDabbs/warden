@@ -13,8 +13,8 @@ Enabled sources are scheduled on their cron cadence, but nothing runs on boot �
 is always a schedule tick, an operator/API "run now", or a rule evaluation that needs
 data the schedule says should already be here (see `ensure_fresh`).
 
-ORDERING: collection completes before rules are evaluated, always. Dynamic rules read
-the stored "state of play", so an evaluation that overlaps a collection is judging the
+ORDERING: collection completes before rules are evaluated, always. Rules read the
+stored "state of play", so an evaluation that overlaps a collection is judging the
 PREVIOUS cycle's data — which shows up as the rule acting a whole cadence late.
 """
 from __future__ import annotations
@@ -65,13 +65,6 @@ class SourceRegistry:
         # one shared collection per source, so a cron tick, a waiting rule and a "run
         # now" that land together join the same run instead of racing three scrapes
         self._inflight: dict[str, asyncio.Task] = {}
-        # "facts moved since the dynamic rules last got a full pass". Set by every
-        # collection that archives a snapshot, consumed by the next evaluation sweep.
-        # Needed because the collection that observes a change is not always the path
-        # that evaluates: a rule's pre-eval collection sees the change, then the cron
-        # tick's own scrape seconds later sees none — and without this flag that
-        # second run would report force=False and leave other sleeping rules unwoken.
-        self._changed_since_eval: dict[str, bool] = {}
         # background refreshes we fire ourselves (a target change); held so the event
         # loop can't garbage-collect a task mid-run
         self._background: set[asyncio.Task] = set()
@@ -232,16 +225,13 @@ class SourceRegistry:
         return self.get_target(source, week)
 
     def refresh_after_target_change(self, key: str) -> None:
-        """Re-collect and re-evaluate a source because its target moved.
+        """Re-collect a source because its target moved.
 
         Nothing in the data changed, but the bar it is measured against did — and the
         daily share is derived from the weekly number, so "how much today?" changes the
-        moment the parent saves 21 over 19. Without this the new target only bites at
-        the next hourly poll, and a dynamic rule asleep until its own next check would
-        judge tonight against last week's number. Marked as changed so the sweep is
-        forced rather than skipped as "no new facts".
+        moment the parent saves 21 over 19. Re-collecting re-emits the derived signals,
+        which wakes any rule watching them, rather than waiting for the next hourly poll.
         """
-        self._changed_since_eval[key] = True
         task = asyncio.create_task(self._run_quietly(key))
         self._background.add(task)
         task.add_done_callback(self._background.discard)
@@ -408,13 +398,13 @@ class SourceRegistry:
     # ── the run pipeline ─────────────────────────────────────────────────────
     async def run_source(self, key: str, live: bool | None = None,
                          scheduled: bool = False) -> SourceRun:
-        """A full cycle for one source: collect and persist, THEN evaluate the rules.
+        """A full cycle for one source: collect and persist (which emits its signals).
 
         `scheduled` marks the cron tick. A rule waking on the same instant collects
         via `ensure_fresh` first, so by the time the tick runs, this hour's data is
         often already stored — re-scraping it seconds later (as the audit showed,
         twin runs at :05 and :08 every hour) buys nothing and doubles the load on the
-        source's session. The tick then skips straight to the evaluation sweep.
+        source's session. The tick then reuses the stored run.
         Manual "Run now" keeps scheduled=False: an operator asking for a run gets one.
         """
         run: Optional[SourceRun] = None
@@ -438,32 +428,8 @@ class SourceRegistry:
                 log.info("source %s already collected this tick — evaluating only", key)
         if run is None:
             run = await self.collect_now(key, live)
-        if run.ok and self.ctx.evaluator is not None:
-            # Tell the evaluator when the facts moved since the last sweep — whichever
-            # path collected them — so a rule that is WAITING on that data sees it at
-            # once (Luke finishing at 16:52 was collected at 17:00 and acted on at
-            # 18:00). It is not a blanket force: a rule that has put itself to sleep
-            # until tomorrow has already answered its question and stays asleep. See
-            # RuleEvaluator.wakeable_early.
-            #
-            # Peek now, clear only after a sweep that really happened: evaluate_all
-            # has refusal paths that RETURN rather than raise (stale source data, no
-            # LLM backend), and a pop-then-restore-on-exception pattern would eat the
-            # wake-up on those — and on a CancelledError, which `except Exception`
-            # never sees. Known narrow limitation (accepted): a rule that evaluated
-            # on pre-change data <60s before the sweep is deduped by the evaluator's
-            # duplicate guard and catches up on its own next check.
-            changed = self._changed_since_eval.get(key, False)
-            try:
-                results = await self.ctx.evaluator.evaluate_all(f"source:{key}",
-                                                                on_data_change=changed)
-            except Exception:
-                log.exception("dynamic-rule eval after source %s failed", key)
-            else:
-                swept = not any(isinstance(r, dict) and r.get("skipped")
-                                for r in (results or []))
-                if swept:
-                    self._changed_since_eval.pop(key, None)
+        # Rules are not called from here. A collection emits its signals on the bus,
+        # and the rules engine wakes exactly the rules whose trigger watches them.
         return run
 
     async def collect_now(self, key: str, live: bool | None = None) -> SourceRun:
@@ -519,12 +485,11 @@ class SourceRegistry:
                 res.state["documents"] = docs
 
             state_changed = False
-            if res.state:      # latest "state of play" for the dynamic evaluator
+            if res.state:      # latest "state of play" the rules judge against
                 self.ctx.db.set_kv(f"state:{key}", json.dumps(res.state, default=str))
                 # archive a snapshot when the data actually changed (progress over time)
                 state_changed = self.ctx.db.record_state_snapshot(key, res.state)
                 if state_changed:
-                    self._changed_since_eval[key] = True
                     log.info("state changed for %s — snapshot archived", key)
 
             mode = "live" if sctx.live else "fixtures"

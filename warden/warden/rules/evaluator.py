@@ -168,7 +168,7 @@ class RuleEvaluator:
             }
         return world
 
-    def action_catalog(self, snapshot) -> list[dict[str, Any]]:
+    async def action_catalog(self, snapshot) -> list[dict[str, Any]]:
         cat: list[dict[str, Any]] = [
             {"kind": "set_service", "group": g.name, "service": t.id, "current": t.state.value}
             for g in snapshot.groups for t in g.services
@@ -176,6 +176,26 @@ class RuleEvaluator:
         for g in snapshot.groups:
             cat.append({"kind": "set_group", "group": g.name,
                         "note": "blocked = turn ALL of this group's services off; allowed = all on"})
+        # Per-device switches. Without these the model can only think in whole groups,
+        # so "YouTube off on Luke's laptop" has no move available and it reaches for
+        # the group instead — taking a sibling's YouTube with it.
+        #
+        # The devices come from AdGuard, not from config: a device can join a group by
+        # TAG (Luke's laptop is in `kids` because it is tagged user_child, with no
+        # entry of its own), so the config list would miss exactly the machine this
+        # exists for.
+        try:
+            devices = await self.ctx.adguard.list_devices({})
+        except Exception:                      # never let the menu break an evaluation
+            devices = []
+        for d in devices:
+            if not getattr(d, "group", None):
+                continue
+            for t in self.ctx.config.services_for_group(d.group):
+                cat.append({"kind": "set_client_service", "client": d.name,
+                            "service": t.id,
+                            "note": "ONE service on ONE device — use this when the rule "
+                                    "names a person's own device rather than a group"})
         for m in self.ctx.config.managed_services:
             cat.append({
                 "kind": "set_host_service", "service": m.id, "name": m.name,
@@ -511,7 +531,7 @@ class RuleEvaluator:
             return [{"skipped": "source data is not live", "sources": stale}]
         snapshot = await self.ctx.adguard.snapshot()
         world = await self.build_world(snapshot)
-        catalog = self.action_catalog(snapshot)
+        catalog = await self.action_catalog(snapshot)
         results = []
         for r in rules:
             try:
@@ -580,5 +600,5 @@ class RuleEvaluator:
                     "reason": f"refusing to act on non-live data — {note}"}
         snapshot = await self.ctx.adguard.snapshot()
         world = await self.build_world(snapshot)
-        catalog = self.action_catalog(snapshot)
+        catalog = await self.action_catalog(snapshot)
         return await self.evaluate_and_apply(rule, world, catalog, reason_tag)

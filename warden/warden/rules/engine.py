@@ -480,6 +480,9 @@ class RuleEngine:
         elif k == "set_client":
             await self._require_client(ag, action.client)
             await ag.set_client(action.client, action.state)
+        elif k == "set_client_service":
+            await self._require_client(ag, action.client)
+            await ag.set_client_service(action.client, action.service, action.state)
         elif k == "set_protection":
             await ag.set_protection(action.enabled)
         elif k == "add_rule":
@@ -554,6 +557,8 @@ class RuleEngine:
             return f"group {a.group}={a.state.value}"
         if k == "set_client":
             return f"client {a.client}={a.state.value}"
+        if k == "set_client_service":
+            return f"{a.client}/{a.service}={a.state.value}"
         if k == "set_protection":
             return f"protection={'on' if a.enabled else 'off'}"
         if k == "add_rule":

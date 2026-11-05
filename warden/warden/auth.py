@@ -62,7 +62,27 @@ _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 # the request writes a row to his practice log and moves his own day tally, and it
 # cannot assert a result — the server judges the strokes (see routes_practice), so
 # the most a forged request can do is add a failed attempt.
-_PUBLIC_WRITE = {"/api/practice/attempt"}
+#
+# The second is his "check now" button, and it is narrow the same way: it re-reads his
+# own sources and wakes only the rules already watching his work (checknow.py), which
+# then decide exactly as they would at their next look, once every couple of minutes
+# at most. It cannot say what the answer is — at worst Warden looks a little sooner.
+_PUBLIC_WRITE = {"/api/practice/attempt", "/api/practice/check-now"}
+
+# What a KID account may POST. Running a source is "go and look again"; running a rule
+# is "apply the rule you already wrote, now". Neither invents a decision — the rule's
+# own conditions still have to hold — so the worst a kid can do is make Warden act on
+# the current truth sooner than it would have. Everything that sets state directly
+# (switches, groups, devices, protection, editing rules) stays with the parents.
+_KID_RUN = (
+    re.compile(r"^/api/sources/[^/]+/run$"),
+    re.compile(r"^/api/automations/[^/]+/run$"),
+    re.compile(r"^/api/handwriting/poll$"),       # "I've scanned it — look now"
+)
+
+
+def kid_may(path: str, method: str) -> bool:
+    return method == "POST" and any(r.match(path) for r in _KID_RUN)
 
 # Usernames go into a cookie value verbatim, so keep them to characters that survive
 # the trip. Anything else is a configuration mistake, and is dropped with a warning
@@ -76,8 +96,16 @@ _USERNAME_OK = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 #     call happened; reading the transcript is a parent's business.
 #   * /api/hosts/{name}/discover — probes the NAS over SSH for how to start and stop
 #     its services. That is preparation for a change, not a status read.
-_ADMIN_READ_EXACT = {"/api/llm"}
-_ADMIN_READ_PREFIX = ("/api/llm/",)
+#   * /api/attempts — what every device in the house has been looking up. A per-device
+#     browsing record, and its "not managed, got through" rows are a list of which
+#     devices get round the blocks: exactly what a kid should not be handed.
+#   * /api/handwriting/pages[/...] — the scanned pages and the transcripts of what Luke
+#     wrote. His own strip (/api/practice/today) says done-or-why-not without either.
+#   * /api/devices — MAC addresses, and every unknown address on the network with what
+#     it streams: the same "which devices get round the blocks" list as /api/attempts.
+#   * /api/actions/reset — the reset preview: what is unblocked by hand, and where.
+_ADMIN_READ_EXACT = {"/api/llm", "/api/attempts", "/api/devices", "/api/actions/reset"}
+_ADMIN_READ_PREFIX = ("/api/llm/", "/api/handwriting/pages")
 _ADMIN_READ_RE = re.compile(r"^/api/hosts/[^/]+/discover$")
 
 
@@ -121,9 +149,13 @@ class Auth:
 
         # keyed by casefolded name (so "Cliff" signs in as "cliff"); the value keeps the
         # spelling to display, and the password to stamp signatures with
+        kids = parse_users(settings.auth_kids)
         self._accounts: dict[str, tuple[str, str]] = {
-            u.casefold(): (u, p) for u, p in accounts.items()
+            u.casefold(): (u, p) for u, p in {**accounts, **kids}.items()
         }
+        # Kid accounts sign in the same way and appear in the audit the same way; the
+        # only difference is what the gate lets them POST.
+        self._kids: frozenset[str] = frozenset(u.casefold() for u in kids)
         self.enabled = bool(self._accounts)
         # may a signed-out visitor see the status? (the whole point of the two tiers)
         self.public_view = bool(settings.public_view)
@@ -203,6 +235,18 @@ class Auth:
         tok = cookies.get(COOKIE)
         return self._token_user(tok) if tok else None
 
+    def is_kid(self, username: Optional[str]) -> bool:
+        return bool(username) and username.casefold() in self._kids
+
+    def role(self, cookies: Mapping[str, str]) -> str:
+        """`parent` | `kid` | `viewer` — what this browser is, in one word."""
+        if not self.enabled:
+            return "parent"
+        who = self.user_for(cookies)
+        if who is None:
+            return "viewer"
+        return "kid" if self.is_kid(who) else "parent"
+
     def can_control(self, cookies: Mapping[str, str]) -> bool:
         """May this request change something? (With no accounts set up: yes, anyone.)"""
         return not self.enabled or self.user_for(cookies) is not None
@@ -264,13 +308,25 @@ def make_auth_middleware(auth: Auth):
         user = auth.user_for(request.cookies) if auth.enabled else None
         request.scope.setdefault("state", {})["warden_user"] = user
 
-        if not auth.enabled or user is not None:
-            return await call_next(request)
-
         path = request.url.path
         method = request.method.upper()
+        is_kid = user is not None and auth.is_kid(user)
+
+        # A parent (or an unguarded Warden) passes straight through.
+        if not auth.enabled or (user is not None and not is_kid):
+            return await call_next(request)
+
         if path in _PUBLIC_EXACT or path.startswith(_PUBLIC_PREFIX):
             return await call_next(request)
+
+        # ── a kid: may look at anything a viewer may, and may press Run ──────
+        if is_kid:
+            if method in _SAFE_METHODS and not _admin_read(path):
+                return await call_next(request)
+            if kid_may(path, method) or path in _PUBLIC_WRITE:
+                return await call_next(request)
+            return _deny(path, method,
+                         "that needs a grown-up — you can run the sources and rules")
 
         # ── nobody is signed in ──────────────────────────────────────────────
         if not auth.public_view:

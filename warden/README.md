@@ -7,8 +7,8 @@ that feed the rules — all in one container. No Home Assistant in the loop.
 > "When Luke has completed his Atom Learning, allow YouTube for the kids."
 > "At 8pm every day, disable all kids devices."
 
-You write rules like that. Warden compiles each into a typed trigger + actions and runs
-them against AdGuard directly.
+You write rules like that. Warden splits each into when to look, what must be true and
+what that changes, and runs them against AdGuard directly.
 
 ---
 
@@ -34,8 +34,9 @@ This repo used to drive AdGuard through Home Assistant (see `../packages`, `../i
    Reminders     (live + fake)        + scheduler              (pluggable)
    Numbers
    Devices        clients/services    ⏰ cron + signal          ┌ atom      (Google SSO,
-   Rules          rules/protection    🧠 LLM evaluator         │            captured once)
-   Sources                             (self-scheduling)       ├ weduc     (form login,
+   Attempts       rules/protection    🧠 planner/judge/        │            captured once)
+   Rules          query log (read) ──► who-tried-what tally
+   Sources                             resolver per rule       ├ weduc     (form login,
    Activity      Host control                                  │            self-recapturing)
    About         (SSH → QNAP)                                  └ parentpay (SSO off Weduc)
                        │                     ▲                        │ emits
@@ -51,7 +52,8 @@ This repo used to drive AdGuard through Home Assistant (see `../packages`, `../i
   `atom.luke.daily_complete = true`; rules react to them.
 - **Runs anywhere.** With no AdGuard reachable it falls back to an in-memory *fake*
   (set `ADGUARD_MODE=live` to remove the fallback so failures surface instead); with no
-  Anthropic key *and* no `claude` CLI the rule compiler falls back to a deterministic parser; and every source ships
+  Anthropic key *and* no `claude` CLI picked rules still run and a built-in parser still
+  splits plain sentences (written parts wait for a backend); and every source ships
   fixtures you can run on demand. So it always boots and demos. What it will *not* do is
   quietly substitute: a **live** run that cannot reach its portal fails and keeps the
   previous data, rather than passing fixtures off as real.
@@ -86,7 +88,7 @@ device `user_child` and it joins the kids group with no config entry of its own)
 **clients** (only the devices you want tied to a named person), **services** (the on/off
 toggles), **subjects** (people), **sources** (scrapers + cron), **quick_actions** (the
 Dashboard's buttons), **hosts** / **managed_services** (the SSH lever), and the **signal
-vocabulary** the rule compiler understands.
+vocabulary** rules can name.
 
 It is read **once at startup** — edit it and restart (`docker compose restart warden`).
 Secrets never live here; they come from `.env` via the names in each source's `secrets:`
@@ -94,77 +96,46 @@ map.
 
 ## How a rule works
 
-1. You type English in the **Rules** tab. Warden shows a live compiled preview.
-2. On save it's compiled to a `CompiledRule` (trigger + conditions + actions) and stored.
-3. **Schedule** triggers ("at 8pm every day") run on a cron scheduler.
-   **Signal** triggers fire when the signal bus sees the matching transition.
-4. Actions: allow/block a service for a group, disable a whole group ("all kids
-   devices"), allow/block one named device, **start or stop a whole-house service over
-   SSH**, toggle AdGuard protection, or add/remove a custom filtering rule.
-5. Every action is written to the **Activity** log and pushed live to the UI.
+Every rule has three parts, each **written** in plain English or **picked** from menus:
 
-## Two kinds of rule — deterministic and AI-evaluated
+| Part | Question it answers | Written → decided by | Picked → runs as |
+|---|---|---|---|
+| **When** (trigger) | when should it look? | the *planner*: `{next_at, watch}` | cron / "every N min" / a fact changing |
+| **If** (rule) | is it true right now? | the *judge*: `{value, explanation, facts_used}` | an expression over facts |
+| **Then / Otherwise** (outcome) | what should that change? | the *resolver*: `{actions, reason}` | selectors ("block the kids group", "all streaming") |
 
-Warden splits rules by whether they depend on live data:
+A picked part runs in code with no model. A written part is **re-read at every firing**,
+never compiled at save time, so "on track" or "school day" means what it means *today*.
+Each part has its own Test button in the **Rules** tab, and nothing a Test decides is applied.
 
-- **Deterministic (⏰)** — pure time/action rules like *"at 8pm every day, disable all kids
-  devices"* run on an exact cron schedule. No LLM, no cost, precise to the minute.
-- **Dynamic (🧠)** — rules that reference someone's live progress (*"switch on YouTube when
-  Luke has done 30 mins and scored 80%"*) are **evaluated on the fly by the LLM**. Each cycle
-  Warden hands the model (a) the rule, (b) the live **state of play** from the sources (Atom:
-  today's minutes, topics, assignments…), and (c) the **menu of switches** with their current
-  state — and it returns which switches to flip, *from that menu only*. The adapters do still
-  publish a baked `atom.luke.daily_complete` signal, but a dynamic rule doesn't consume it —
-  the evaluator re-reads the raw state of play and the rule's own English each time, so a rule
-  can set a bar the signal doesn't encode ("30 mins *and* 80%").
+- **Describe it.** Type one sentence and Warden splits it into the three boxes as a draft;
+  you check and save the boxes. With no model a plain "at 8pm block YouTube for the kids"
+  still splits, via a built-in parser. The yaml `rules:` seeds use that parser on first boot.
+- **Guard vs rule.** "Only on school days" is a *guard* on the trigger ("don't look"), not the
+  rule ("look, the answer is no"). Putting it in the rule would block the kids all weekend.
+- **Undecided is not no.** Missing or stale data makes the verdict *undecided*, and undecided
+  never fires an outcome. A rule reading a source whose data isn't live is refused outright.
+- **Waking up.** A clock trigger gets a real cron job. A written trigger gets a one-shot job
+  at the planner's `next_at`, plus a subscription to exactly the facts in its `watch` list, so
+  an unrelated source changing never wakes it. Everything is re-planned daily at 00:05 and
+  re-armed on restart.
+- **Data first.** A clock-driven look waits for any collection that is running or overdue
+  (up to `WARDEN_COLLECT_WAIT_SEC`, default 180s) before reading the world.
+- **Holds.** A clock rule is a *reset*: it clears a manual hold and writes. A rule reacting to
+  data *respects* holds. Writes that would change nothing are skipped.
+- **Cache.** A verdict is reused while its facts are unchanged, but never past midnight.
 
-Decisions are **validated** (only real groups, services and host services get through) and
-**audited with the reasoning**, which also shows on the rule card (*"last: Luke has done 0 min
-today; the rule requires 30"*). They are **idempotent by instruction**: the model is shown each
-switch's current state and told not to return a no-op — the write path doesn't re-check, so
-that one is a prompt guarantee rather than a code one.
+Actions: allow/block a service for a group, a whole group, one device or one service on
+one device; **start or stop a whole-house service over SSH**; toggle AdGuard protection;
+add/remove a custom filtering rule. Every firing is written to **Activity** with its
+reasoning, and every model call is kept verbatim.
 
-Dynamic rules need an LLM backend (API key or the Claude CLI); with neither they are skipped.
-The compiler auto-classifies: mention a person or words like minutes/score/done/practice and a
-rule becomes dynamic; otherwise it stays deterministic. **The classifier promotes but never
-demotes** — so a rule can compile to a perfectly good signal trigger and *still* be marked
-dynamic, at which point that trigger is decorative and only the evaluator acts on it. The
-seeded "when Luke has completed his Atom Learning" rule is exactly this case, which is why it
-does nothing at all without a backend.
+Code: `warden/rules/v2/` (engine, planner, judge, outcomes, facts), `warden/rules/dispatch.py`
+(the one place actions hit AdGuard/SSH, with the hold rules), `warden/api/routes_automations.py`
+(the API; rules are stored as "automations" because the IF part is called the rule). Design and
+history: [`docs/rules-rework-PLAN.md`](../docs/rules-rework-PLAN.md).
 
-**It refuses to act on stale data.** If any enabled source's stored data isn't live — an
-expired session, a portal that didn't answer — every dynamic rule is skipped for that cycle,
-switches are left where they are, and Activity records *"refusing to act on non-live data"*.
-Better to leave the house as it is than to act on last week's picture of it.
-
-### Dynamic rules schedule themselves
-
-There is **no fixed polling interval**. A rule's English carries its own cadence, and every
-evaluation returns a `next_check_at` that the engine arms as a one-shot job:
-
-> "…No need to check while he's at school; on school days don't start checking until 4pm,
-> then check hourly until 7pm or until he's finished. At 8pm block all streaming again."
-
-While that instant is in the future the rule is **asleep** — the safety-net tick
-(`WARDEN_EVAL_INTERVAL_MIN`, cron-anchored so checks land on the clock) won't wake it, and
-nor will a poll that brings back the same facts as the last one. That gating is what makes
-"don't check while he's at school" real rather than advisory.
-
-New data can pull a rule forward, but **only if it was about to look anyway** — within a
-two-hour early-wake window. A rule waiting on the data, checking hourly with its next look
-minutes away, shouldn't sit on the answer to its own question; a rule that said "not until
-tomorrow at 4pm" has already answered it, and waking it contradicts the instruction in its own
-text. That distinction is what `scripts/test_wake_semantics.py` exists to hold.
-Wake-ups are clamped to 5 minutes … 7 days,
-persisted, and re-armed after a restart; "Evaluate now" always overrides. Editing the text
-clears the schedule the old text chose.
-
-**Data first, decisions second.** A rule's wake-up and the source poll it depends on are both
-anchored to the hour, so an evaluation waits for any collection that is running or overdue
-before it reads the world (up to `WARDEN_COLLECT_WAIT_SEC`, default 180s, **per source**). Without that
-barrier a rule reads the *previous* run's stored data and acts a full cadence late.
-
-To reason about school days the evaluator gets a day-by-day lookahead from Weduc's own
+To reason about school days the planner and judge get a day-by-day lookahead from Weduc's own
 calendar (`school.upcoming_days`, `school.next_school_day`) covering term dates, INSET days and
 closures — a lookup, not an inference, because a weekday in term time can still be an INSET day
 and Weduc's term *periods* run past the last school day.
@@ -240,6 +211,29 @@ writes, so the 8pm rule can fire and still leave the one unblocked tablet alone;
 timed ones back when they lapse. A group switch that is on for some devices and off for
 others reads **mixed · blocked on N devices**.
 
+## Who tried what — the Attempts tab
+
+AdGuard's own Query Log could not say which devices had been trying YouTube: it kept about a
+minute of traffic (a 1000-row memory buffer, thrown away whenever its disk write failed —
+the AdGuard machine's 4 GB disk had filled) and named every device in 10.7.11.0/26 after that
+one catch-all client. So `warden/querylog.py` reads the log every 15 seconds, files each
+looked-up hostname under the AdGuard blocked-service it belongs to — using AdGuard's own
+rules, so "YouTube" means exactly what AdGuard's YouTube switch means — and keeps hourly
+counts per device and service for 30 days.
+
+The **Attempts** tab shows them: who looked up what, whether it got through or was blocked
+(tracker-list drops kept apart, because Netflix's telemetry being dropped is not Netflix being
+blocked), and when. Below that, every address on the network with a *looks like* guess from
+its lookups (Samsung TV, Echo, Fire tablet, Android TV…), a red flag on anything looking up an
+encrypted-DNS resolver, and the addresses that never ask AdGuard at all — which DNS filtering
+cannot touch. Devices are named by their own AdGuard client, then by AdGuard's rDNS/ARP name,
+never by a CIDR catch-all. It is **parents only**: a per-device browsing record, and a list of
+which devices get round the blocks, is not for the kids.
+
+Read-only against AdGuard, and quiet: no audit lines, no signals, no WebSocket pushes. What it
+watches is the `querylog:` block in `warden.yaml`. USER-GUIDE §2c covers reading it and the
+firewall rules that close the side doors.
+
 ## Turning protection off
 
 The Network-protection toggle is the nuclear switch: AdGuard filters nothing, for everyone.
@@ -258,8 +252,8 @@ device-name question disappears — the account already answers it.
 
 ## Seeing what the model was asked
 
-Warden asks a model to do four things — compile a rule, judge a dynamic rule, read the school
-messages for Reminders, and read the newsletter. Each is a decision made in your house on a
+Warden asks a model to do a handful of things — plan, judge or resolve a written rule part,
+split a sentence into a rule, read the school messages for Reminders, and read the newsletter. Each is a decision made in your house on a
 model's say-so, so each is recorded **verbatim**: system prompt, the message as it went out,
 and the reply as it came back.
 
@@ -324,26 +318,22 @@ The cookie-signing key is derived from every password unless you pin `WARDEN_SEC
 changing any one of them signs **everyone** out. Pin it to a random string and changing one
 person's password signs out only that person.
 
-## Rule-compiler backend — API key *or* your Claude Code login
+## Model backend — API key *or* your Claude Code login
 
-`WARDEN_LLM` picks how English becomes rules:
+`WARDEN_LLM` picks how Warden reaches a model (for written rule parts, the sentence
+splitter and the reminders page):
 
 | value | uses |
 |---|---|
 | `auto` (default) | API key if set, else the Claude Code CLI if installed, else the parser |
 | `api` | Anthropic API (`ANTHROPIC_API_KEY`) |
 | `cli` | the local **`claude`** CLI (`claude -p`) — reuses your Claude Code login, **no API key, no extra billing** |
-| `off` | the built-in deterministic parser only |
+| `off` | no model: picked rule parts only, and the built-in parser for splitting |
 
-`WARDEN_LLM_MODEL` picks the model that compiles rules (haiku by default — cheap and fast).
-`WARDEN_EVAL_MODEL` picks the one that judges dynamic rules, and is deliberately stronger,
-because that model also has to do the clock-and-term arithmetic to choose its own next
-wake-up.
-
-The deterministic parser handles the common time-and-service phrasings offline, but it can only
-ever emit `set_service` and `set_group` — per-device actions, whole-house service control,
-multi-moment rules and every AI-evaluated rule need a backend. The active backend is shown on
-the About tab.
+`WARDEN_LLM_MODEL` is the default model (haiku — cheap and fast). Each rule part can be
+pointed elsewhere: `WARDEN_PLAN_MODEL` (trigger), `WARDEN_JUDGE_MODEL` (rule; falls back to
+`WARDEN_EVAL_MODEL`, deliberately stronger, because judging a week of progress is the hard
+part) and `WARDEN_RESOLVE_MODEL` (outcome). The active backend is shown on the About tab.
 
 ## Atom Learning — first run (Google sign-in)
 
@@ -363,7 +353,7 @@ session expires; the Sources card tells you when it has.
 
 It reads `islands` (topics completed, with timestamps), `learning-resources` (set work),
 `learning-journey-targets` (this week's plan), `score` (attainment 0–1 overall + per subject
-+ mastery) and `mock_tests` (exact % correct) — assembling a **state of play** the dynamic
++ mastery) and `mock_tests` (exact % correct) — assembling a **state of play** the
 rules reason over (today's minutes, per-topic completion times, subject attainment, recent
 mock results, assignments). Each
 change is archived (`GET /api/sources/atom/history`) so Luke's progress accumulates over time.
@@ -489,6 +479,21 @@ With no LLM backend the page still does its job — it checks which way round ea
 faces — but it does *not* verify that the digit is the right one. That is stated plainly
 rather than papered over.
 
+**It only marks him down for what it is for.** A reversal counts on **2, 3, 5 and 7**
+and nowhere else: a backwards 9 is a real observation, is recorded as one, and is let
+through, because it is not what he is here to fix and being pulled up on it would teach
+him the page is out to get him. The bar on the other six digits is deliberately low —
+if what he drew could plausibly be the digit, it passes. Two things still fail on any
+digit, because neither is a judgement about handwriting: an **empty box**, and a
+**different digit** confidently read. `apply_marking_policy()` is that rule and nothing
+else; it runs after both judges, so nothing it excuses is lost from the record — the
+finding stays in `shape.facing` with an `excused` line saying why it was let through.
+
+And when it *is* a reversal, it says so — on the box (*back to front*), in the headline
+(*"That 3 is back to front"*) and in the coaching line. That phrase is the one he needs
+to recognise, so it is never softened into "not quite right" or folded in with the other
+ways of being wrong.
+
 **Sometimes it withholds the answer.** About one number in three is *held back*: Warden
 says only "you've got one wrong" and leaves him to find it, because finding your own
 mistake is a different skill from being shown one. The withholding happens at the edge —
@@ -592,12 +597,18 @@ real and unreachable by DNS: a Fire tablet playing a film it has already downloa
 
 ## Checking it still works
 
-Two offline checks. Neither touches the live instance, the real AdGuard or a model:
+Offline checks. None touches the live instance, the real AdGuard or a model:
 
 ```powershell
-.venv\Scripts\python.exe scripts/test_wake_semantics.py   # guards the wake-up rules
-.venv\Scripts\python.exe scripts/test_access_control.py   # guards the view/control split
+.venv\Scripts\python.exe scripts/test_rules_v2.py          # the rules engine
+.venv\Scripts\python.exe scripts/test_automations_api.py   # the rules API, real app + fake AdGuard
+.venv\Scripts\python.exe scripts/test_access_control.py    # guards the view/control split
+.venv\Scripts\python.exe scripts/test_attempts.py         # the query-log collector + Attempts API
 ```
+
+`scripts/ui/test_automations_ui.mjs` and `scripts/ui/test_attempts_ui.mjs` render the Rules
+and Attempts tabs in jsdom (the docker line is in each header) — `node --check` proves app.js
+parses, not that a tab renders.
 
 `test_access_control.py` builds the real app against a throwaway SQLite file and the fake
 AdGuard, then tries **every** mutating route signed out — the list swept out of the app's own
@@ -605,8 +616,8 @@ OpenAPI schema, so a route added later is covered without anyone remembering to 
 
 `scripts/smoke.py` exercises the API end to end, but **it mutates whatever it points at** —
 its last step sets `kids/youtube = allowed` and never restores it, and the Atom run it does
-(against fixtures, `live=false`) still pushes signals onto the live bus, which can make dynamic
-rules fire. Point it only at a throwaway instance:
+(against fixtures, `live=false`) still pushes signals onto the live bus, which can wake rules
+watching them. Point it only at a throwaway instance:
 
 ```powershell
 $env:ADGUARD_MODE="fake"; $env:WARDEN_PORT="8099"; $env:WARDEN_DB="data/smoke.db"
@@ -621,24 +632,31 @@ $env:ADGUARD_MODE="fake"; $env:WARDEN_PORT="8099"; $env:WARDEN_DB="data/smoke.db
 | State | `GET /api/state` · `/status` · `/config` · `/audit` · `/llm` · `/llm/{id}` |
 | Actions | `POST /api/actions/{service,group,client,protection}` · `GET /api/actions/quick` · `POST /api/actions/quick/{id}` |
 | Devices | `GET /api/devices` · `POST /api/devices/unblock` · `DELETE /api/devices/override` |
+| Attempts | `GET /api/attempts?hours=24` (parents only) |
 | Hosts | `GET /api/hosts/services` · `POST /api/hosts/services/{id}` · `GET /api/hosts/{host}/discover` |
-| Rules | `GET/POST /api/rules` · `PUT/DELETE /api/rules/{id}` · `POST /api/rules/preview` · `/{id}/run` · `/{id}/recompile` · `/{id}/toggle` |
+| Rules | `GET/POST /api/automations` · `GET /catalog` · `POST /describe` · `POST /test` · `GET/PUT/DELETE /{id}` · `POST /{id}/run` · `/{id}/toggle` · `GET /{id}/evaluations` |
 | Sources | `GET /api/sources` · `POST /{key}/run` · `GET /{key}/items` · `/{key}/history` · `/{key}/documents` · `GET/PUT/DELETE /{key}/target` |
 | Signals | `GET /api/signals` · `/{key}/history` · `POST /api/signals/emit` |
 | Reminders | `GET /api/reminders` · `POST /api/reminders/refresh` |
-| Practice | `GET /api/practice/{next,stats,glyphs}` · `POST /api/practice/attempt` |
+| Practice | `GET /api/practice/{next,stats,glyphs,today}` · `POST /api/practice/attempt` · `POST /api/practice/check-now` |
+| Devices | `GET /api/devices` · `POST/DELETE /api/devices/unblock` · `POST /api/devices/{manage,move,watch}` · `POST/DELETE /api/devices/ignore` |
+| Reset | `GET /api/actions/reset` (preview) · `POST /api/actions/reset` |
 | AdGuard | `GET/POST/DELETE /api/adguard/rules` |
 | Other | `GET /ws` (live) · `GET /healthz` · `GET/POST /login` · `GET /logout` |
 
 With accounts configured, every `POST`/`PUT`/`DELETE` above answers **401** without a session
-cookie, as do `GET /api/llm[/{id}]` and `GET /api/hosts/{host}/discover`. Every other `GET`,
+cookie, as do `GET /api/llm[/{id}]`, `GET /api/hosts/{host}/discover`,
+`GET /api/attempts`, `GET /api/devices` and `GET /api/actions/reset` — to a kid account too. Every other `GET`,
 and `/ws`, stay open. Full contract in `INTERFACES.md`.
 
-There is **one deliberate exception**: `POST /api/practice/attempt` is open, because the
-child using the Numbers page has no account and never will. It is safe to leave open
-because nothing in the request is trusted — the server holds the answer and judges the
-strokes, so a forged request cannot claim a pass, only log a failed attempt.
-`scripts/test_access_control.py` pins the exception list at exactly that one route.
+There are **two deliberate exceptions**, both for the child using the Numbers page, who
+has no account and never will. `POST /api/practice/attempt` is safe to leave open because
+nothing in the request is trusted — the server holds the answer and judges the strokes,
+so a forged request cannot claim a pass, only log a failed attempt.
+`POST /api/practice/check-now` ("I've done my work — check now") re-reads his sources and
+wakes only the rules already watching his work, which then decide exactly as at their
+next look — at worst Warden looks a little sooner. `scripts/test_access_control.py` pins
+the exception list at exactly those two routes.
 
 ## Security & scope
 

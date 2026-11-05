@@ -18,9 +18,10 @@ way, read [README.md](README.md); for running it, [USER-GUIDE.md](USER-GUIDE.md)
 
 - [HTTP routes](#http-routes) — every endpoint, request and response
 - [Live updates](#live-updates) and [Authentication](#authentication--two-tiers) — who may look, who may change
-- [Compiled rules](#compiled-rules) — the AST, the two execution paths, the wake-up contract
+- [Rules](#rules) — trigger → rule → outcome, one firing step by step, waking up, actions
 - [Writing a source adapter](#writing-a-source-adapter) — the extension point
 - [AdGuard](#adguard) — REST surface, the service-state model, group membership
+- [Query log — who tried what](#query-log--who-tried-what) — the collector behind the Attempts tab
 - [Host control](#host-control) — the SSH lever
 - [Configuration](#configuration) — `config/warden.yaml` and the environment
 - [Persistence](#persistence) — tables, kv namespaces, retention
@@ -38,8 +39,9 @@ Two cross-cutting behaviours apply everywhere and are not repeated per row:
 
 - **401** — the auth middleware (`warden/auth.py`) wraps the whole app, and it gates on the
   **method**, not the route. With accounts configured and no valid `warden_session` cookie:
-  every `POST`/`PUT`/`PATCH`/`DELETE` under `/api/` is `401`, as are the two reads that are
-  not status (`GET /api/llm`, `/api/llm/{id}` and `GET /api/hosts/{host}/discover`); every
+  every `POST`/`PUT`/`PATCH`/`DELETE` under `/api/` is `401`, as are the reads that are
+  not status (`GET /api/llm`, `/api/llm/{id}`, `GET /api/hosts/{host}/discover` and
+  `GET /api/attempts`); every
   other `GET` and the WebSocket are served normally. A non-`/api` path gets a `303` to
   `/login?next=…` instead of a JSON body. `/login`, `/logout`, `/healthz`, `/favicon.ico`
   and `/static/*` are exempt. With no accounts configured the middleware is a no-op, and
@@ -55,7 +57,7 @@ All read-only; nothing here mutates AdGuard, so none of them audit or push.
 
 | Method | Path | Does | Body | Response | Non-200 |
 |---|---|---|---|---|---|
-| GET | `/api/state` | Full dashboard snapshot. | — | `StateSnapshot` fields flattened (`adguard`, `groups`, `updated_at`) plus `holds` — a dict keyed `"group/service"` → `{state, since, expires_at}`. `holds` rides alongside rather than inside the snapshot so the UI can badge manual flips the dynamic evaluator must not undo. | — |
+| GET | `/api/state` | Full dashboard snapshot. | — | `StateSnapshot` fields flattened (`adguard`, `groups`, `updated_at`) plus `holds` — a dict keyed `"group/service"` → `{state, since, expires_at}`. `holds` rides alongside rather than inside the snapshot so the UI can badge manual flips the rules must not undo. | — |
 | GET | `/api/status` | The AdGuard connection/protection pill. | — | `AdGuardStatus` — `reachable`, `mode` (`live`\|`fake`), `version`, `protection_enabled`, `url`, `detail`. | — |
 | GET | `/api/config` | Static vocabulary the SPA draws controls from, all out of `config/warden.yaml`. | — | `{adguard:{url}, compiler:{backend, model, eval_model}, auth:{enabled, public_view, user, can_control, accounts}, groups:[{name, tag, services[]}], services[], subjects[], sources:[{key, display_name, enabled, schedule, subject}], signals[], quick_actions[]}`. `compiler.backend` is one of `anthropic-api`, `claude-cli`, `builtin-parser`; `eval_model` falls back to `llm_model`. `auth` is per-request: `user` is the signed-in account or `null`, `can_control` is what the SPA greys itself out on, and `enabled:false` (no accounts at all) reports `can_control:true` for everyone. | — |
 | GET | `/api/audit` | Recent audit entries, newest first. | query `limit: int = 100` | `list[AuditEntry]` — `id, at, actor, action, target, detail, ok, ref`. `ref` points at a bigger record, e.g. `"llm:42"`. | — |
@@ -104,19 +106,108 @@ only what actually applied. When `revert_after_minutes` is set the affected swit
 snapshotted first, so the revert restores exactly what was there rather than imposing a
 blanket baseline. Host-service steps are global and never auto-reverted.
 
-### Devices — `api/routes_devices.py`
+### Devices — `api/routes_devices.py`, `overrides.py`, `devicewatch.py`, `leases.py`
 
-`UnblockBody{client: str, duration: str = "2h"}`; `duration` must be a key of `DURATIONS` =
-`2h`, `4h`, `24h`, `forever` (`forever` = no expiry, stands until cancelled).
+Rebuilt 2026-11-04. **Per-service device unblocks** (`device_unblocks`, one row per device
+and service, `DeviceUnblock{client, service, created_at, expires_at, actor, until}`):
+`AdGuardService._apply` subtracts a device's unblocked services from every group write
+(`ctx.adguard.exemptions()` → `{device: {service}}`). `until` is `reset` (ends when a
+`reset`-policy rule writes that switch — `Dispatcher.execute` calls
+`DeviceUnblocks.end_for_reset` before the write, as it clears pins; 04:00 safety net) or
+`2h`. Expiry by clock re-aligns the device (`DeviceUnblocks.in_line`: pin → unanimous
+non-exempt peers → `reset.last_words` → blocked), never a blanket block. The old
+whole-device `overrides` rows are converted once at start-up (`migrate_legacy`).
+**`unmanaged:`** (config) names AdGuard clients `_resolve_clients` never returns — no
+group, no write, no tag match. **Device watch**: every `network.poll_seconds`, reads
+`network.leases_host`'s leases + ARP over SSH (`leases.COMMAND`, ISC or Kea), binds each
+managed device's MAC(s)/hostname/looks-like kind (`device_identity`), sets its AdGuard
+ids to exactly the addresses its MACs hold (taking an address from another followed
+device; never from one it doesn't follow — that's a `cant_follow` issue), adopts a second
+adapter with the same non-generic hostname, and computes issues (`silent`,
+`looks_different`, `cant_follow`, `hostname_elsewhere`) from the query-log address book.
+
+All parents only (`/api/devices` is in `_ADMIN_READ_EXACT`; the rest are mutations).
 
 | Method | Path | Does | Body | Response | Non-200 |
 |---|---|---|---|---|---|
-| GET | `/api/devices` | Every client AdGuard knows about, managed or not, annotated with its override. | — | `{devices: DeviceInfo[], durations: ["2h","4h","24h","forever"]}` | — |
-| POST | `/api/devices/unblock` | Exempt a device from Warden's group writes for a window, then clear its blocks. | `UnblockBody` | `{ok: true, client, expires_at}` (`expires_at` null for `forever`) | **400** unknown duration; **502** on AdGuard failure, with the override deleted again so no phantom exemption is left behind. |
-| DELETE | `/api/devices/override` | Cancel an override early and put the blocks straight back. | `UnblockBody` (**required JSON body on a DELETE**) | `{ok: true, client}` | **404** no override for that client; **502** on AdGuard failure. |
+| GET | `/api/devices` | Every AdGuard client (managed or not) with its unblocks and identity; the to-sort list; issues; recent moves; the watch's status. | — | `{devices: [DeviceInfo + identity], groups: {group: [service]}, until: ["reset","2h"], issues[], unknown[], ignored[], moves[], watch: {last_run, following, querylog, leases: {configured, ok, server, count, at, error}}}` | **401** not a parent |
+| POST | `/api/devices/unblock` | Unblock services (all of the group's, if empty) on one managed device. Rows recorded before the write; deleted again if it fails. | `{client, services: [], until: "reset"\|"2h"}` | `{ok, unblocks: [DeviceUnblock]}` | **400** not managed / unknown service / unknown `until`; **502** AdGuard |
+| DELETE | `/api/devices/unblock` | End some (or all) of a device's unblocks and put it back in line. | `{client, services: []}` (**required JSON body**) | `{ok, changed: [service]}` | **400** |
+| POST | `/api/devices/manage` | Bring a device under control: `ip`+`name` = new AdGuard client with the group's `match_tags`; `client` = give an existing client the tags. Bound, lined up with the group. | `{group, ip?, name?, client?}` | `{device, group, ips, macs, changed}` | **400** group has no `match_tags` / address taken / name taken / `unmanaged:` |
+| POST | `/api/devices/move` | A warning's fix: the device is now at `ip` (taken from any other client). | `{client, ip}` | `{device, ids, taken_from}` | **400** |
+| POST / DELETE | `/api/devices/ignore` | Leave an unknown address alone / undo. | `{key: "mac:…"\|"ip:…", note?}` | `{ok}` | **400** bad key |
+| POST | `/api/devices/watch` | Run the device watch now. | — | `{moves, issues, leases}` | — |
 
-The exemption is recorded *before* the unblock so a rule firing in the gap can't re-block
-the device a moment after we cleared it.
+### Reset — `api/routes_actions.py`, `reset.py`
+
+`reset.last_words(ctx)` replays the last `LOOKBACK_HOURS` (96) of real evaluations of
+**enabled** automations, oldest first; every `ActionResult` with status
+`applied`/`already`/`spared` sets `(group, service)` (set_service, set_group expanded) or
+`(device, service)` (set_client expanded, set_client_service). Per device and service the
+later of the two wins. `plan()` = holds + unblocks + pending quick reverts + per-device
+changes to reach the last word (`unknown` where none); `reset()` clears all three kinds of
+manual control (and any legacy `overrides`), writes each device once
+(`set_device_states`), audits one `reset` line. Host services: holds cleared, state left.
+
+| Method | Path | Does | Response | Non-200 |
+|---|---|---|---|---|
+| GET | `/api/actions/reset` | The preview. Changes nothing. | `{holds[], unblocks[], timers[], changes: [{device, group, service, from, to, by, at}], unchanged, unknown[], rules[]}` | **401** not a parent |
+| POST | `/api/actions/reset` | Do it. | the plan + `failed[]` | **502** |
+
+`/api/state` and the WS `state` frame carry `unblocks: {device: [{service, until,
+expires_at, actor}]}` alongside `holds`.
+
+### Attempts — `api/routes_attempts.py`
+
+Who tried to reach which service, from Warden's own tally of AdGuard's query log
+(`warden/querylog.py`, see [Query log — who tried what](#query-log--who-tried-what)).
+Read-only; no audit, no `after_change`. **Parents only**: the path is in
+`_ADMIN_READ_EXACT`, so a signed-out visitor and a kid account both get `401` — it is a
+per-device browsing record, and its "not managed, got through" rows are a list of which
+devices get round the blocks.
+
+| Method | Path | Does | Body | Response | Non-200 |
+|---|---|---|---|---|---|
+| GET | `/api/attempts?hours=24` | Every (address, service) pair seen in the last `hours` (clamped to 1 … `querylog.keep_days`×24), every address that asked AdGuard anything, and the ones on the network that asked nothing. Reads the DB **plus** the not-yet-flushed counts, so it is never a flush behind. | — | `{window_hours, since, now, timeline_unit: "hour"\|"day", slots[], collector, services[], rows[], devices[], silent[], stats_available, stats_hours}` | **401** signed out or a kid; **503** when `ctx.querylog` is None (unreachable in practice) |
+
+- `rows[]` — `{client, name, name_source, adguard_client, group, managed, looks_like, service,
+  service_name, allowed, blocked, tracker, restricted, first_seen, last_seen, hours_active,
+  top_domains[≤3], timeline: [[slot, allowed, blocked], …]}`, newest `last_seen` first.
+  `allowed` includes `restricted` (answered with the safe-search variant). `tracker` is a
+  lookup an ad/tracker list dropped — the service's telemetry going nowhere, **not** the
+  service blocked — so it is never counted in `blocked`, and a tracker-only slot is left out
+  of `timeline` altogether. `slot` is a UTC hour ISO string, or a local (`WARDEN_TZ`) date when
+  the window is over 48 hours. `managed` is `null` — not `false` — when AdGuard's client list
+  has not been readable since boot: whether Warden manages the device is then unknown.
+- `slots[]` — every slot the strip should draw, in order, computed server-side (UTC hours from
+  `since`; or local dates from `since` to today). The browser draws exactly these rather than
+  stepping its own clock, which lost today's cell across the October clock change.
+- `services[]` — `{id, name, group, warden_switch, devices, allowed, blocked,
+  unmanaged_allowed}`; `name` and `group` come from AdGuard's catalogue, so TikTok has a name
+  though Warden has no TikTok switch.
+- `devices[]` — `{client, name, name_source, adguard_client, group, managed, looks_like,
+  hints{label: n}, encrypted_dns, lookups_24h, lookups_seen, last_seen, services[]}`.
+  `lookups_24h` is AdGuard's own count (`/control/stats` `top_clients`) over `stats_hours` —
+  24 by default, but AdGuard's statistics interval is a setting, read from the answer
+  (`time_units` × `len(dns_queries)`) rather than assumed; null when unavailable.
+  `encrypted_dns` counts lookups of public DoH/DoT resolvers by name.
+- `silent[]` — private unicast addresses AdGuard has a client or a runtime name for (ARP
+  entries with no name included) that made no lookups within `stats_hours` and none Warden saw
+  in 24 hours; AdGuard's own address is excluded. IPv4 sorts before IPv6.
+- `collector` — `QueryLogCollector.status()`: `{state: collecting|starting|failing|fake|disabled,
+  mode, since, last_poll_at, last_ok_at, last_error, failures, rows_counted, gaps[≤10],
+  gap_seconds_24h, watching, adguard_log: {read, enabled, interval_days, anonymised, ignored[],
+  ignored_enabled, saved_log_newest}}`. `gaps` lists only the latest ten; `gap_seconds_24h`
+  comes from a per-hour tally of every gap (the hour straddling the edge pro rata), so it
+  can neither forget the ~600 small gaps a day AdGuard's failing writes cause nor exceed 24 h.
+  `saved_log_newest` comes from a read past the memory buffer every ten minutes: set when that
+  page runs from the present straight into rows hours old — AdGuard is not writing to disk.
+
+Naming (`querylog.build_index`): a persistent client whose ids contain that **exact** address,
+then AdGuard's runtime name for it (rDNS, ARP, DHCP, hosts), then nothing (`name_source:
+"ip"`). CIDR, MAC and ClientID ids never name a device — AdGuard's own `client_info.name` would
+name all of 10.7.11.0/26 after the catch-all. `managed` is Warden's group membership, exactly
+as `list_devices` decides it.
 
 ### Hosts — `api/routes_actions.py`
 
@@ -128,25 +219,25 @@ the device a moment after we cleared it.
 | POST | `/api/hosts/services/{sid}` | Start or stop a service over SSH, and pin it under `_host/{sid}` so the evaluator can't flip it back (movie night stays a movie night). | `HostServiceBody` | `{id, requested: "running"\|"stopped", ok, detail}` | **404** no such managed service; **502** on an exception from the SSH layer. |
 | GET | `/api/hosts/{name}/discover` | Probe the box for `qpkg_cli`, `docker`, `systemd`, `init.d` — a QNAP may run Plex either way and the correct command differs, so look rather than guess in config. | — | `{uname, qpkg_cli, qpkg_list, docker, docker_ps, systemctl, initd}`, each `{exit, out, err}` or `{error}`; probing stops at the first connection error. | **404** no such host; **400** when SSH isn't available (`asyncssh` missing, or the host's user/password env vars unset). |
 
-### Rules — `api/routes_rules.py`
+### Rules — `api/routes_automations.py`
 
-Bodies: `PreviewBody{text: str}`, `CreateBody{text: str, enabled: bool = True}`,
-`UpdateBody{text: Optional[str] = None, enabled: Optional[bool] = None}`, `RunBody{dry: bool
-= False}`.
-
-Create/update/toggle/recompile/delete all call `ctx.engine.reload_rules()` so the running
-engine's schedule and signal subscriptions stay in sync with the store.
+Stored and served as "automations" (the IF part of each is called its `rule`). Every
+mutating route re-arms the engine (`reload` + `_replan`) so schedules and watches follow
+the store at once.
 
 | Method | Path | Does | Body | Response | Non-200 |
 |---|---|---|---|---|---|
-| GET | `/api/rules` | All stored rules. | — | `list[Rule]` | — |
-| POST | `/api/rules/preview` | Compile without persisting. | `PreviewBody` | `CompiledRule` — `trigger, conditions, actions, summary, confidence, warnings, dynamic`. | **400** on a genuine parse failure (`ValueError`); other compiler exceptions propagate as 500. |
-| POST | `/api/rules` | Create a rule, storing the compiled AST or a `compile_error`. | `CreateBody` | `Rule` | — (compile failure is stored on the rule, not raised) |
-| PUT | `/api/rules/{rid}` | Update text and/or enabled. Recompiles **only if the text actually changed**, and then drops `next_check_at`/`next_check_reason` — the text drives the cadence, so a rewrite invalidates the wake-up the old text asked for. | `UpdateBody` | `Rule` | **404** no such rule |
-| POST | `/api/rules/{rid}/recompile` | Compile the stored text again without changing a word — PUT only recompiles on a text change, so a rule that compiled badly had no way back except editing it into something else and back again. Audits the outcome, `ok=False` if there is an error *or* any warning. | — | `Rule` | **404** |
-| POST | `/api/rules/{rid}/toggle` | Flip `enabled`; disarms the pending next-check when switching off. | — | `Rule` | **404** |
-| DELETE | `/api/rules/{rid}` | Delete a rule (no body). | — | `{ok: true, id}` | **404** |
-| POST | `/api/rules/{rid}/run` | Fire by hand. Deterministic rules run their compiled actions; dynamic rules are evaluated live by the LLM against current world state. | `RunBody`, **optional** (`body: Optional[RunBody] = None`, so an empty request means `dry=False`) | Deterministic: `{ok, detail, actions:[…per-action ok/error]}`, or `{ok: true, skipped: true, detail, actions: []}` when conditions fail. Dynamic dry run: `{ok, dry, dynamic, condition_met, detail, actions, next_check_at, next_check_reason}` — the wake-up it *would* arm is the whole point of a self-scheduling rule, so a dry run has to show it. Dynamic live: `{ok, dynamic, detail, **evaluate_one result}`. | **404** unknown rule; **400** for a dynamic rule with no LLM backend. |
+| GET | `/api/automations` | All rules, plus whether a model backend exists. | — | `{llm: bool, automations: [Automation + hold_policy, act_mode, uses_model]}` | — |
+| POST | `/api/automations` | Create. | `{automation: {...}}` (id generated if absent) | the rule | **400** invalid spec; **409** id exists |
+| GET | `/api/automations/catalog` | What the pickers offer: facts with live values, comparators, groups, services, categories, devices, host services. | — | dict | — |
+| POST | `/api/automations/describe` | One sentence → a DRAFT split into the three parts. Saves nothing. | `{text, id?}` | `{automation, notes, by: "model"\|"builtin-parser"}` | — |
+| POST | `/api/automations/test` | Decide a spec (saved or not), applying nothing. | `{automation, part: all\|trigger\|guard\|rule\|outcome, branch?}` | per part: `plan` / `guard` / `verdict` / `resolution + results` / `evaluation` | **400** |
+| GET | `/api/automations/{id}` | One rule. | — | the rule | **404** |
+| PUT | `/api/automations/{id}` | Replace. A changed trigger drops its plan (re-planned at once); a changed rule drops its verdict and `last_acted_*`; an outcome-only edit keeps both. | `{automation}` | the rule | **404**, **400** |
+| POST | `/api/automations/{id}/toggle` | Flip or set `enabled`. | `{enabled?}` optional | the rule | **404** |
+| DELETE | `/api/automations/{id}` | Delete. | — | `{ok, id}` | **404** |
+| POST | `/api/automations/{id}/run` | Fire now, for real (a kid account may press this). | — | `{applied, evaluation, automation}` | **404** |
+| GET | `/api/automations/{id}/evaluations` | The last few firings with why each stopped where it did. | `?limit=` (1–100) | `list[Evaluation]` | — |
 
 ### Sources — `api/routes_sources.py`
 
@@ -156,7 +247,7 @@ is a Monday `YYYY-MM-DD`, defaulting to the current week.
 | Method | Path | Does | Body | Response | Non-200 |
 |---|---|---|---|---|---|
 | GET | `/api/sources` | Project the registry: every configured source with manifest, last run, next run, error, live-vs-fixture data note. | — | `list[dict]` | — |
-| POST | `/api/sources/{key}/run` | Collect one source now, then sweep the dynamic rules. | query `live: Optional[bool] = None` — `None` lets the registry decide (fixtures unless secrets and a browser are available). | `SourceRun` — `id, source, started_at, finished_at, ok, item_count, signal_count, detail, state_changed`. | **500** on an unknown key (`KeyError` from `collect_now`, not translated). A collection *failure* is not an error status — it comes back as a `SourceRun` with `ok=false`. |
+| POST | `/api/sources/{key}/run` | Collect one source now. Its signals go onto the bus, which wakes any rule watching them. | query `live: Optional[bool] = None` — `None` lets the registry decide (fixtures unless secrets and a browser are available). | `SourceRun` — `id, source, started_at, finished_at, ok, item_count, signal_count, detail, state_changed`. | **500** on an unknown key (`KeyError` from `collect_now`, not translated). A collection *failure* is not an error status — it comes back as a `SourceRun` with `ok=false`. |
 | GET | `/api/sources/{key}/items` | Recent normalised items. | query `limit: int = 50` | `list[Item]` | — (an unknown key returns `[]`) |
 | GET | `/api/sources/{key}/history` | Archived "state of play" snapshots, newest first, one per change. | query `limit: int = 200` | `list[dict]` | — |
 | GET | `/api/sources/{key}/target` | This week's workload target plus today's share of it, derived from the weekly number rather than fixed. | query `week_start: Optional[str] = None` | `{week_start, islands, origin, note, set_at, published, today}`. `origin` is `override` \| `atom-published` \| `config-default` \| `unset`; `today` is `{islands_due_today, still_to_do_today, completed_today, completed_week_to_date, explain, as_of}` or null — read back from the adapter's stored state rather than recomputed, and suppressed when the snapshot is from a different week. | **404** unknown source |
@@ -186,6 +277,19 @@ Built entirely from data the Weduc/ParentPay adapters already collected; this ne
 | GET | `/api/reminders` | The whole Reminders page. Never waits on the model: with no cached reading for the messages in hand it returns at once with `llm.pending`, runs the reading in the background, and a `reminders` WS event says when it landed. | — | `{generated_at, today, tz, subject, school, days, forms, payments, alerts, clubs, actions, newsletter, data, llm, unverified}` | **503** when `ctx.reminders` is None (unreachable in practice — `build_app` always sets it) |
 | POST | `/api/reminders/refresh` | Same payload, but re-reads the messages instead of reusing the cached reading. This one **does** wait — it is a button press with its own "Re-reading…" state, so the answer is what was asked for. | — | Same shape | **503**, same condition |
 
+### The `set_client_service` action
+
+`{kind, client, service, state}` — one service, on one device. `set_service` is per group
+and `set_client` is per device but all-or-nothing, so neither can express "YouTube off on
+Luke's laptop", which is the shape a per-child time budget needs: it has to bite on one
+child's one habit without taking a sibling's YouTube away or stopping a film someone else
+is watching.
+
+`Outcomes.catalog` offers per-device switches because of this: the devices are read from
+AdGuard rather than from config, since a device can join a group by **tag** (Luke's laptop
+is in `kids` because it is tagged `user_child`, with no config entry of its own) and the
+config list would miss exactly the machine the action exists for.
+
 ### Number practice — `api/routes_practice.py`
 
 The Numbers page: handwriting practice for a child who reverses 2, 3, 5 and 7. Judged by
@@ -198,9 +302,16 @@ Two things here differ from the rest of the API, both deliberate:
   count; the digits stay on the server against the task id, and the verdict is computed
   from the submitted strokes. The day's tally is meant to gate screen time, so it must be
   movable only by writing the number.
-* **`POST /practice/attempt` is open without an account** — the only such write in Warden
-  (`_PUBLIC_WRITE` in `auth.py`, honoured only when public viewing is on). The child has
-  no login. Safe because of the point above: a forged request logs a failed attempt.
+* **`POST /practice/attempt` and `POST /practice/check-now` are open without an account**
+  — the only such writes in Warden (`_PUBLIC_WRITE` in `auth.py`, honoured only when
+  public viewing is on). The child has no login. `/attempt` is safe because of the point
+  above: a forged request logs a failed attempt. `/check-now` asserts nothing: it
+  re-collects `practice.check_refresh`, polls the scanner folder, and fires the rules
+  `RuleEngine.waiting_on(subject)` returns (enabled, not `always`, and watching a
+  `*.<subject>.*` fact right now) as `asked:<subject>`. That firing acts only when the
+  verdict moves, like `fact:`. With no rule waiting, nothing is collected. One run per
+  `practice.check_cooldown_seconds`, and a press inside it returns the last result
+  with `repeat: true`.
 
 `Box{strokes: [[[x, y], …]], png: str}` — stroke points in the box's own pixel
 coordinates (normalised server-side, so the browser's size is irrelevant); `png` is a
@@ -209,14 +320,59 @@ coordinates (normalised server-side, so the browser's size is irrelevant); `png`
 | Method | Path | Does | Body | Response | Non-200 |
 |---|---|---|---|---|---|
 | GET | `/api/practice/next` | Issue a number to write: 3-5 digits (100-99999), with the target digits 2/3/5/7 scaled to the length, not one of the last dozen served. The task is held in memory for 6h. | `?subject=` (defaults to the first configured subject) | `{task_id, words, boxes, subject}` | **503** when `ctx.practice` is None |
-| POST | `/api/practice/attempt` | Judge one **check** of a written number, record it, and republish the day's signals. A held-back number stays open for a second check; any other outcome closes it. | `{task_id, boxes: [Box], ms}` | `mode: "marked"` → `{passed, mode, try, number, words, digits: [DigitVerdict], guides, judged_by, second_opinion, stats}`; `mode: "nudge"` → `{passed: false, mode, try, wrong_count, words, digits: [], guides: {}, judged_by, stats}` | **409** task unknown or expired · **400** more than 8 boxes |
+| POST | `/api/practice/attempt` | Judge one **check** of a written number, record it, and republish the day's signals. A held-back number stays open for a second check; any other outcome closes it. | `{task_id, boxes: [Box], ms}` | `mode: "marked"` → `{passed, mode, try, number, words, digits: [DigitVerdict], guides, judged_by, second_opinion, stats}`; `mode: "nudge"` → `{passed: false, mode, try, wrong_count, reversed_count, words, digits: [], guides: {}, judged_by, stats}` | **409** task unknown or expired · **400** more than 8 boxes |
 | GET | `/api/practice/stats` | Today's tally, the last 12 attempts, 14 days of totals, and whether the second opinion is available. | `?subject=` | `{today, recent, history, second_opinion}` | **503**, same condition |
 | GET | `/api/practice/glyphs` | The taught form of every digit as stroke paths in a unit box — the same points the matcher judges against, so the animated guide cannot drift from what the page will accept. | — | `{glyphs: {"0": [[[x, y], …]], …}}` | — |
+| GET | `/api/practice/today` | The day's three for the strip on the Numbers tab: Atom (today's islands vs `islands_due_today`, from the bus), the numbers against `practice.daily_target`, and the handwriting page's status. A guide for the child; the rule decides. No transcripts, no images, never the question's answer key (`answer` is the wanted answer, sent only once his page counted and his answer wasn't right). A model-written passage not yet written is written here first. | `?subject=` | `{subject, atom: {completed, due, done}, numbers: {right, target, done}, handwriting: {day, done, pages, legibility, problem, status, page_id, set_up, task, passage, question, answer, answer_mark, min_words, recent[]} \| null, check: {available, rules[], running, cooldown_left, next_look, last}}` | — |
+| POST | `/api/practice/check-now` | Luke's "check now" (`checknow.py`): re-read his sources and the scanner folder, then wake the rules waiting on his work. Open without an account (above). | `?subject=` | `{at, refreshed: [key], rules: [{id, name, status, answer, applied, explanation, next_look}], next_look?, repeat?, cooldown_left?, joined?}` | **503** no `ctx.checknow` |
+
+### Handwriting pages (`routes_handwriting.py`, `warden/handwriting.py`)
+
+The scanned handwriting page. A watcher polls `handwriting.inbox` (a local folder or
+`smb://host/share/folder`), reads each new file once with Claude vision, and `assess()`
+decides in code. The date always gates: today's, at the top (day first, year optional,
+within `date_within_lines`). With `handwriting.writing_decides: true` the writing also
+decides: handwriting at all, then `copy_share`/`copy_match` in copy mode, or `min_words`
+/ same-words / repeat in free mode (`writing_findings()`, first failure wins). With
+`false` (the current setting) those findings go into the page's `detail` as "writing not
+checked for now — …" and the page is `accepted`. At start-up (`housekeep()`), reads cut
+off by a restart go back to `needs_review` for the retry, and today's Warden-made
+verdicts are re-made from the stored readings under the current config. Statuses: `accepted`
+(the only one that counts) · `needs_review` · `not_handwriting` · `date_missing` ·
+`date_wrong` · `date_not_at_top` · `too_little` · `repeat` · `same_words` (free mode) ·
+`not_passage` (copy mode) · `answer_missing` · `answer_wrong` (both only with
+`question_decides`) · `unreadable_file` · `rejected` · `duplicate` · `skipped`
+(already in the folder when first watched) · `reading`. With `task.writer: model` each
+writing day's passage is written by the model (`PassageWriter`, purpose
+`handwriting:passage`) at `target_words(day)` = `start_words` + `grow_words` × writing
+days counted since `start_day`, checked in code (`check_written`: within ±10%, an
+accepted answer present in the text), and stored in kv as
+`handwriting:passage:<subject>:<n>` the first time it's needed. A failed write on
+first need stores the list's passage instead, so it never changes mid-day. Each page
+row keeps `task` (the passage's number and question) and `answer_mark`
+(`right | not_right | missing`, from `mark_answer()` on the reading's `answer`). Signals:
+`handwriting.<subject>.up_to_date` (the gate: a page today, or a day off under
+`every_days`) `| page_due_today | page_done_today | pages_today | legibility_today |
+page_problem`. `today` in `/api/practice/today` also carries `due, up_to_date,
+every_days, next_due, last_counted`.
+
+**Parents only** for every `/api/handwriting/pages…` route, reads included
+(`_ADMIN_READ_PREFIX`): they carry the scans and transcripts. `POST /api/handwriting/poll` is
+also open to a kid account (`_KID_RUN`): "I've scanned it — look now".
+
+| Method | Path | Does | Body | Response | Non-200 |
+|---|---|---|---|---|---|
+| GET | `/api/handwriting/pages` | The watcher's status, the passage he's on (with its answer), and every page from the last `days` days, newest first, with the model's reading. | `?days=` (≤120, default 14) | `{status: {inbox, inbox_error, poll_seconds, last_poll, reader, min_words, task}, today, passage: {number, by, words, target?, title, text, question, answer, answer_words, why?} \| null, pages: [{id, day, seen_at, file, status, problem, detail, decided_by, reading, words, legibility, pages, image, task, answer_mark, …}]}` | **401** not a parent |
+| GET | `/api/handwriting/pages/{id}/image` | The stored scan (first page, greyscale JPEG at reading size). | — | `image/jpeg` | **404** none stored |
+| POST | `/api/handwriting/pages/{id}/accept` | A parent counts the page, whatever Warden made of it. Republishes the signals. | `{note?}` | the page | **404** |
+| POST | `/api/handwriting/pages/{id}/reject` | A parent says it doesn't count; `note` becomes the problem Luke sees. | `{note?}` | the page | **404** |
+| POST | `/api/handwriting/pages/{id}/reread` | Read the stored scan again and re-decide (clears a parent's decision). | — | the page | **404** · **409** no scan stored |
+| POST | `/api/handwriting/poll` | Look in the folder now rather than at the next poll. | — | `{new: [id], status}` | — |
 
 `DigitVerdict` keeps **both judges' readings side by side and overwrites neither**:
 
 ```
-{expect, verdict, read, mirrored, why,
+{expect, verdict, read, mirrored, why, excused,
  shape:  {facing, own_score, mirror_score, facing_margin, nearest},
  claude: {digit, mirrored, unclear} | null,
  claude_note, decided_by}
@@ -228,6 +384,13 @@ the upright expected glyph) against `mirror_score` (distance to its mirror) — 
 wins, by at least `MIRROR_MARGIN`. `shape.nearest` is the open-set ranking; it is
 **recorded and never acted on**, because ranking a drawing against all twenty templates
 scored 3/6 on real handwriting while the facing comparison scored 6/6.
+
+`apply_marking_policy()` runs last and decides which findings actually count. A reversal
+counts only on `TARGET_DIGITS` (2, 3, 5, 7); on any other digit a `backwards` or
+`unreadable` finding is downgraded to `pass` with `excused` saying why, while
+`shape.facing` keeps the finding itself. `blank` and `wrong_digit` are never excused — an
+empty box and a confidently-different digit are not handwriting judgements. This is why
+`verdict` can read `pass` on a box whose `shape.facing` is `mirrored`.
 
 **Claude cannot change `shape.facing`.** It is asked which digit it sees; a digit other
 than the expected one makes the verdict `wrong_digit`, and its `mirrored` reading is kept
@@ -245,8 +408,9 @@ each judge said.
 About one number in three (`NUDGE_CHANCE`) is issued as a **nudge**: when it comes back
 wrong, the reply carries `wrong_count` and nothing else — no `number`, no `digits`, no
 `guides`. The digits are judged and stored in full regardless; only the *reply* is
-reduced, so there is nothing in the browser to read ahead. `should_hold_back(nudge, tries,
-wrong)` is the whole rule: the flag is fixed at issue time, only the first check can be
+reduced, so there is nothing in the browser to read ahead. `reversed_count` says how many of those are reversals, so the page can say "one of them
+is back to front" — the KIND of mistake, which is what he is learning to spot, without a
+hint as to which box. `should_hold_back(nudge, tries, wrong)` is the whole rule: the flag is fixed at issue time, only the first check can be
 held, the count must be non-zero and at most `NUDGE_MAX_WRONG` (2). The second check
 always reveals, so a client that simply re-POSTs unchanged gets the answer.
 
@@ -285,21 +449,17 @@ Signals published after every check, and again at local midnight so a new day re
 **DELETE with a required JSON body** — two routes, both of which will 422 on an empty
 DELETE:
 
-- `DELETE /api/devices/override` takes `UnblockBody`. Only `client` is read; `duration` is
-  accepted and ignored (the SPA sends `{client, duration: "2h"}` anyway).
+- `DELETE /api/devices/unblock` takes `{client, services}` (empty `services` = all), and
+  `DELETE /api/devices/ignore` takes `{key}`.
 - `DELETE /api/adguard/rules` takes `RuleBody`.
 
-`DELETE /api/rules/{rid}` and `DELETE /api/sources/{key}/target` take no body — the latter
+`DELETE /api/automations/{id}` and `DELETE /api/sources/{key}/target` take no body — the latter
 uses a `week_start` query param.
 
 **Deliberate "200 with ok:false"** rather than an error status:
 
-- `POST /api/rules/{rid}/run` on a dynamic rule whose evaluation raises: returns `{ok:
-  false, dynamic: true, applied: [], detail: "evaluation failed: …"}` after auditing. An
-  evaluation failure is information, not a server fault — a 500 gave the UI an unparseable
-  body and told the operator nothing.
-- `POST /api/rules/{rid}/run` on an uncompiled rule, and on one whose conditions don't hold
-  (`{ok: true, skipped: true}` — a rule that "wouldn't run" is a successful answer).
+- `POST /api/automations/{id}/run` whatever the rule decides: the `evaluation.status`
+  (`acted`, `noop`, `undecided`, `refused`, `unresolved`, `error`, …) is the answer.
 - `POST /api/hosts/services/{sid}` when the SSH command runs but exits non-zero: `{ok:
   false, detail}`. Only a transport-level exception is a 502.
 - `POST /api/sources/{key}/run` when collection fails: a `SourceRun` with `ok=false`.
@@ -315,7 +475,7 @@ the `API` wrapper at line 155, base `/api`):
 |---|---|
 | `GET /api/llm` | The Activity feed shows LLM lines from `/audit` and opens transcripts via `/llm/{id}`; the listing endpoint is unused. |
 | `GET /api/actions/quick` | The dashboard builds its buttons from `config.quick_actions` instead, so the `affects` expansion this route computes is never displayed. |
-| `POST /api/actions/client` | Per-device flips in the UI go through `/devices/unblock` and `/devices/override`. The engine's `set_client` action calls `ctx.adguard.set_client` directly, not this route — so it is API-only surface. |
+| `POST /api/actions/client` | A whole device on (= every service unblocked until the reset, via `DeviceUnblocks`) or off. The UI uses `/devices/unblock`; the engine's `set_client` action calls `ctx.adguard.set_client` directly — so it is API-only surface. |
 | `GET`/`POST`/`DELETE /api/adguard/rules` | The whole custom-rules area is unreachable from the UI; only compiled `add_rule`/`remove_rule` rule actions exercise the underlying service methods. |
 | `GET /api/sources/{key}/history` | No caller. |
 | `GET /api/sources/{key}/documents` | No caller — the newsletter digests surface through `/api/reminders` instead. |
@@ -468,15 +628,17 @@ Exact: `/login`, `/logout`, `/healthz`, `/favicon.ico`. Prefix: `/static/`.
 | Request | Response |
 |---|---|
 | `GET` on `/api/*` (except the admin reads below) or `/ws` | served |
-| `GET /api/llm`, `/api/llm/{id}`, `/api/hosts/{host}/discover` | `401` |
+| `GET /api/llm`, `/api/llm/{id}`, `/api/hosts/{host}/discover`, `/api/attempts` | `401` |
 | Any `POST`/`PUT`/`PATCH`/`DELETE` on `/api/*` | `401 {"detail": "read-only — sign in to change anything in Warden"}` |
 | Any non-`/api` path | `303` to `/login?next=<path>` |
 | Anything at all, when `WARDEN_PUBLIC_VIEW=0` | `401` / `303` as above |
 
 The `/api` vs page split exists so a fetch from the SPA gets a status it can act on instead
-of a login page's HTML. The two admin-only reads are there because they are not "the current
+of a login page's HTML. The admin-only reads are there because they are not "the current
 status of things": `/api/llm*` returns the verbatim prompts and replies, which quote the
-household's school messages, and `discover` runs commands on the NAS over SSH.
+household's school messages, `discover` runs commands on the NAS over SSH, and
+`/api/attempts` is what every device in the house has been looking up. The same reads are
+shut to a kid account.
 
 The `path == "/ws"` branch is close to dead: `make_auth_middleware` is installed with
 `app.middleware("http")`, which never runs for a WebSocket scope. It fires only for a plain
@@ -527,322 +689,98 @@ Nothing else does — not a restart, not a redeploy, not logout.
 
 ---
 
-## Compiled rules
+## Rules
 
-A rule is `WHEN <trigger> [IF <conditions>] THEN <actions>`. The compiler turns one
-plain-English instruction into a `CompiledRule`; the engine runs it. The types in
-`warden/rules/schema.py` are frozen and JSON-round-trippable — they are persisted in SQLite
-as the rule's `compiled` blob, so a shape change breaks stored rules.
+One engine: `warden/rules/v2/engine.py` (`RuleEngine`, `ctx.engine`). A rule is stored as an
+`Automation` (`warden/rules/v2/spec.py`) in the `automations` table — the whole spec as JSON,
+with its latest `plan`, `verdict` and outcome bookkeeping in their own columns. Design and
+history: `docs/rules-rework-PLAN.md`.
 
-Two execution paths exist, and they are mutually exclusive per rule:
+### The spec
 
-| Path | Owner | Fires on | Rules it touches |
-|---|---|---|---|
-| Deterministic | `RuleEngine` (`engine.py`) | APScheduler cron job, or a `SignalBus` emit | `dynamic=False` |
-| Live evaluation | `RuleEvaluator` (`evaluator.py`) | the rule's own one-shot wake-up, a source refresh, or the safety-net tick | `dynamic=True` |
+| Part | Type | Modes | Decided by (written) | Runs as (picked) |
+|---|---|---|---|---|
+| trigger | `TriggerSpec` | `text` \| `picked` (+ optional guard: `guard_text` or `guard` expr) | `planner.py` → `Plan{next_at, watch, why}` | `at` / `cron` / `every` → cron arithmetic; `on_fact` → a watch |
+| rule | `RuleSpec` | `always` \| `text` \| `picked` (expr tree) | `judge.py` → `Verdict{value: bool\|null, explanation, facts_used, missing}` | `expr.py`, three-valued |
+| when_true / when_false | `OutcomeSpec` | `text` \| `picked` (selectors and/or literal actions) | `outcomes.py` → `Resolution{actions, reason}` | `SetSelector` expanded at fire time |
 
-### CompiledRule
+Written parts are re-read at every firing; nothing is compiled at save time.
 
-| Field | Type | Default | Meaning |
-|---|---|---|---|
-| `trigger` | `Trigger` (discriminated on `kind`) | required | the one moment/event that fires the rule |
-| `conditions` | `list[Condition]` | `[]` | all must hold before actions run |
-| `actions` | `list[Action]` | `[]` | what to do, in order |
-| `summary` | `str` | `""` | one-line human echo of the whole rule |
-| `confidence` | `float` | `1.0` | compiler's confidence, 0..1 |
-| `warnings` | `list[str]` | `[]` | compile-time caveats shown on the rule |
-| `dynamic` | `bool` | `False` | rule depends on live source data, so the LLM evaluator judges it against the current world state instead of a fixed trigger |
+### One firing (`RuleEngine.fire` → `_evaluate`)
 
-`summary`, `confidence` and `warnings` are informational — nothing in either execution path
-reads them.
+1. A clock-driven firing (`time`, `manual`, `startup`, `replan`) of a rule that reads a
+   source waits on `registry.ensure_fresh()`.
+2. One `FactSnapshot` — every decision below sees the same instant.
+3. Guard: false → `guarded`; undecided → `guard_undecided`. Neither reaches the rule.
+4. Refuse (`refused`) if a fact the last verdict used comes from a non-live source.
+5. Verdict (cached while its fingerprint — date, each fact's value, the hour only when the
+   rule reads the clock — is unchanged). `null` → `undecided`, and **never** acts.
+6. Refuse again on the facts this verdict actually used.
+7. A fact-woken firing with `act_mode == "on_change"` whose verdict equals
+   `last_acted_value` → `unchanged`.
+8. Resolve the branch's outcome. A resolution error → `unresolved` (not marked as acted, so
+   the next firing retries). Every model-offered action refused → also `unresolved`.
+9. Apply through the dispatcher → `acted` / `noop` / `error`; or with `dry=True` (Test)
+   → `would_act` / `noop`, recording nothing.
 
-The surrounding `Rule` row carries the English source plus bookkeeping: `id`, `text`,
-`enabled`, `compiled` (`None` if compilation failed), `compile_error`, `source` (`user |
-seed | api`), `created_at`, `updated_at`, `last_fired_at`, `last_result`, and the two
-wake-up columns `next_check_at` (ISO-8601 UTC) and `next_check_reason`.
+Every non-dry firing is persisted, re-planned, written to `automation_evaluations`, and
+audited as `automation` with the verdict's explanation.
 
-### Triggers
+### Waking up
 
-| Variant | `kind` | Fields |
-|---|---|---|
-| `ScheduleTrigger` | `"schedule"` | `cron: str` (5-field, evaluated in the engine's tz), `describe: str = ""` |
-| `SignalTrigger` | `"signal"` | `signal: str` (key from `config.signals`), `edge: SignalEdge = "becomes_true"`, `comparator: Comparator = "is_true"`, `value: bool \| float \| str \| None = None`, `describe: str = ""` |
-| `ManualTrigger` | `"manual"` | `describe: str = "run manually"` |
+* Picked `at`/`cron` triggers get real cron jobs (`v2:cron:<id>:<n>`).
+* `plan.next_at` gets a one-shot (`v2:plan:<id>`), re-armed after every firing, clamped
+  5 min … 7 days, nudged 15 s out if overdue at restart.
+* `plan.watch` (plus picked `on_fact` keys; `*` = whatever the rule reads) subscribes the
+  rule to exactly those bus signals. A signal that is unchanged, or not watched, wakes
+  nothing. Sources never call the engine directly.
+* `replan_all` at 00:05 local; at startup, any enabled rule with no plan is planned.
+* The planner is given `latest_verdict {value, at_local}` so wording like "stop once he is
+  on track" can be honoured.
 
-`SignalEdge` is `becomes_true | becomes_false | changes | on_value`. `Comparator` is
-`is_true | is_false | == | != | > | >= | < | <=`.
+### Hold policy
 
-Edge matching (`_trigger_matches`) derives the transition from `(prev, signal)` rather than
-the bus's own edge string, so a first-ever emit (`prev is None`) counts as a transition —
-that is what makes the "simulate Luke finished Atom" demo fire. The comparator is applied to
-`signal.value` first via `_cmp`, which never raises (a `TypeError`/`ValueError` on the
-numeric comparators returns `False`). `changes` and `on_value` are then both satisfied by
-the bus's `changed` flag alone — they are indistinguishable in the engine, so `on_value`
-adds only its comparator, not a distinct edge.
+`Automation.hold_policy()` — `holds` if set, else `reset` when the trigger's `act_mode()` is
+`always` (a picked clock trigger) and `respect` otherwise. `reset` maps to the dispatcher's
+`fired_by="reset"`, `respect` to `"signal"`.
 
-### Conditions
-
-| Variant | `kind` | Fields |
-|---|---|---|
-| `SignalCondition` | `"signal"` | `signal: str`, `comparator: Comparator = "is_true"`, `value: bool \| float \| str \| None = None` |
-| `TimeWindowCondition` | `"time_window"` | `after: str \| None` (`"HH:MM"`), `before: str \| None`, `weekdays: list[int] \| None` (0=Mon..6=Sun) |
-
-`_eval_conditions` requires all of them; a signal the bus does not know reads as `None`,
-which fails `is_true`, `==` and the numeric comparators but *satisfies* `is_false` and `!=`;
-an unparseable `"HH:MM"` is ignored rather than failing the
-window. Conditions gate dry runs as well as real ones, so "Run now (dry)" reports "wouldn't
-run" honestly.
-
-**No compile path is meant to emit a condition.** `compile_fallback` hardcodes `conditions=[]`, and the
-LLM system prompt says `"conditions": [], // ALWAYS empty` and routes anything needing a
-condition to `dynamic=True`. Nothing *strips* them on the LLM path, though, so a model that
-returned one would have it validated and persisted. In practice the machinery runs only for a
-hand-written or previously-persisted `compiled` blob.
-
-### Actions
+### Actions — `warden/rules/dispatch.py`
 
 | Variant | `kind` | Fields | Executed by |
 |---|---|---|---|
 | `SetServiceAction` | `set_service` | `group`, `service`, `state: ServiceState` | AdGuard — `ag.set_service` |
 | `SetGroupAction` | `set_group` | `group`, `state` (`blocked` = all of the group's services off) | AdGuard — `ag.set_group`, or per-service writes when holds are in play |
 | `SetClientAction` | `set_client` | `client`, `state` | AdGuard — `ag.set_client` |
+| `SetClientServiceAction` | `set_client_service` | `client`, `service`, `state` | AdGuard — `ag.set_client_service` |
 | `SetProtectionAction` | `set_protection` | `enabled: bool` | AdGuard — `ag.set_protection` (whole network) |
-| `AddRuleAction` | `add_rule` | `rule: str` (AdGuard filtering syntax) | AdGuard — `ag.add_rule` |
-| `RemoveRuleAction` | `remove_rule` | `rule: str` | AdGuard — `ag.remove_rule` |
-| `SetHostServiceAction` | `set_host_service` | `service: str` (`ManagedServiceConfig.id`), `running: bool` | hosts — `ctx.hosts.set_running` |
+| `AddRuleAction` / `RemoveRuleAction` | `add_rule` / `remove_rule` | `rule: str` | AdGuard |
+| `SetHostServiceAction` | `set_host_service` | `service` (`ManagedServiceConfig.id`), `running: bool` | hosts — `ctx.hosts.set_running` |
 
-`ServiceState` is `allowed | blocked`.
+`Dispatcher.execute(action, fired_by, who)` validates targets against config first
+(`_require_group`, `_require_service`, `_require_client` — resolved against
+`ag.resolve_clients()`, because a device can join a group by tag), then:
 
-`set_host_service` is global by nature: it starts or stops the real process for everyone in
-the house and ends anything mid-stream, so both prompts tell the model to use it only when
-the instruction plainly means the service itself.
+* `reset` — pins are cleared **before** the write; clearing afterwards meant a transient
+  AdGuard error stranded the pin.
+* `signal` — held switches are spared and reported in the note.
 
-Targets are validated against config before dispatch, so an unknown name raises a clear
-`ValueError` that `run_rule` audits (`ok=False`) rather than failing murkily inside the
-AdGuard layer: `_require_group`, `_require_service`, `_require_client` (resolved against
-`ag.resolve_clients()`, not config alone, because a device can join a group by AdGuard tag),
-and `config.managed_service` for the host kind. A missing `ctx.adguard` or `ctx.hosts`
-raises `RuntimeError`.
+Holds apply to `set_service`, `set_group` (partial) and `set_host_service` (keyed
+`("_host", service)`). `Outcomes.apply` skips any write that would change nothing
+(`needs_change`), so an outcome is idempotent in code, not by prompt.
 
-Manual holds are honoured per action kind. `run_rule` classifies the fire as `"signal"` when
-`reason` starts with `signal:` and `"reset"` otherwise (cron, or a human pressing Run now):
+A model-resolved action must carry `state` exactly `"blocked"` or `"allowed"`; anything
+else is refused and reported, never read as `allowed`.
 
-* `reset` — the write *is* the reset a hold waits for, so pins are cleared **before** the
-  write; clearing afterwards meant a transient AdGuard error stranded the pin and locked the
-  evaluator out of the switch it could have repaired.
-* `signal` — automation must not undo a parent's hand, so held switches are spared and the
-  spared set is reported in the audit note.
+The dispatcher also owns quick-action reverts (`arm_quick_revert`, in-memory by design).
 
-Holds apply to `set_service`, `set_group` (partial: unheld services are written
-individually, held ones counted in the note) and `set_host_service` (keyed `("_host",
-service)`). `set_client`, `set_protection`, `add_rule` and `remove_rule` are not hold-aware.
+### Offline parsing
 
-### The `dynamic` flag
-
-A rule is dynamic when it depends on live source data — someone's minutes, scores,
-completion, a form — or when it names more than one moment, or needs a condition of any
-kind. Both deterministic paths skip such a rule outright.
-
-`reload_rules`, before scheduling any cron job (`engine.py:303`):
-
-```python
-            if rule.compiled.dynamic:            # dynamic rules run via the evaluator, not cron
-                continue
-```
-
-`_handle_signal`, before matching any signal trigger (`engine.py:358`):
-
-```python
-            if rule.compiled.dynamic:            # dynamic rules run via the evaluator, not signals
-                continue
-```
-
-The consequence: a dynamic rule's compiled `trigger` and `actions` are inert. The
-deterministic compiler emits `ManualTrigger` with an empty action list for one, and the
-evaluator re-reads `rule.text` from scratch at every wake-up. A dynamic rule with no LLM
-backend never runs at all — `evaluate_all` returns `[{"skipped": "no LLM backend for dynamic
-rules"}]`.
-
-### Who can emit which action
-
-| Action kind | Deterministic parser (`compile_fallback`) | LLM compiler | AI evaluator (`_parse_actions`) |
-|---|---|---|---|
-| `set_service` | yes | yes | yes |
-| `set_group` | yes | yes | yes |
-| `set_host_service` | no | yes | yes |
-| `set_client` | no | yes | no |
-| `set_protection` | no | yes | no |
-| `add_rule` | no | yes | no |
-| `remove_rule` | no | yes | no |
-
-The deterministic parser produces **at most one** action (`actions = [action]`), chosen by
-`_parse_action`: a named service wins (`set_service`, defaulting to the service's first
-group with a warning and confidence 0.7 if no group is named), otherwise a recognised group
-gives `set_group`. State comes from whichever of the vocabulary's
-`block_words`/`allow_words` appears first. If no action is found and the text looks dynamic,
-it returns a `dynamic=True` shell (manual trigger, no actions, confidence 0.6); if it is not
-dynamic, it raises `ValueError`. Triggers it can emit: `SignalTrigger` (best-scoring vocab
-signal, minimum score 3), `ScheduleTrigger` (a clock time and/or day token, validated with
-`croniter`), else `ManualTrigger` with a warning and confidence 0.5.
-
-`compile()` degrades to the parser on any backend error and, when it does, inserts a warning
-on the rule and caps confidence at 0.5 — the parser understands one clause and a clock, so a
-three-part instruction can silently compile down to a fraction of itself and still look
-healthy in the UI.
-
-The evaluator accepts only the three kinds above; anything else the model returns is dropped
-silently. Each is re-validated against config: the group must exist, the service must exist
-*and* belong to that group, a host service must resolve via `config.managed_service`. State
-is `blocked` only for the literal string `"blocked"`, so any unrecognised value becomes
-`allowed`.
-
-### Vocabulary
-
-`build_vocabulary(config)` derives the controlled terms from `WardenConfig`, so ids always
-match the user's real setup: `groups` + `group_aliases`, `services` (each with `groups` and
-aliases from `SERVICE_ALIASES`, falling back to `[id, name.lower()]`), `subjects`, `signals`
-(`key`, `type`, `describe`, `subject`, `source`), `host_services`, and the
-`allow_words`/`block_words` lists. `prompt_reference()` renders it for the compiler's system
-prompt — including the warning that a host service affects everyone, not a group. The
-fallback parser consumes the same structure (`group_aliases` in `_find_group`, `aliases` in
-`_find_service`, the word lists in `_parse_state`, signals in `_parse_signal`), so both
-compilers agree on the vocabulary. The evaluator does not use `Vocabulary`; it builds its
-action catalog from the live AdGuard snapshot plus `config.managed_services`.
-
-### The wake-up scheduling contract
-
-A dynamic rule chooses its own next check as part of each evaluation, from the cadence
-written into its English ("no need to check while he's at school … then hourly until 7pm").
-That value is load-bearing: it is the only thing that will wake the rule, so the prompt
-states plainly that nothing else will evaluate it beforehand.
-
-**Format.** The model returns `next_check_local` as a bare local wall-clock `"YYYY-MM-DD
-HH:MM"` with no offset, and `_parse_next_check` attaches the household zone here. Asking for
-an offset was a real source of error — the model wrote the intended hour but stamped it
-`+00:00`, so during BST every wake-up landed an hour late, inconsistently. Parsing tries
-`fromisoformat` (with `Z` → `+00:00`), then `%Y-%m-%d %H:%M`, `%Y-%m-%d %H:%M:%S`,
-`%Y-%m-%dT%H:%M`; a naive result gets `settings.tz` (UTC if that zone fails to load); the
-result is converted to UTC. The legacy key `next_check_at` is accepted as a fallback field
-name.
-
-**Clamps.** A too-soon value would spin the evaluator and the bill; a too-far one would
-strand the rule.
-
-| Bound | Value | Result |
-|---|---|---|
-| `_MIN_NEXT_CHECK` | 5 minutes | `now + 5m`, reason suffixed `(clamped: asked to wake too soon)` |
-| `_MAX_NEXT_CHECK` | 7 days | `now + 7d`, reason suffixed `(clamped: asked to wake >7d out)` |
-| `_FALLBACK_NEXT_CHECK` | 1 hour | used when nothing parses; reason suffixed `(no usable next_check_at; defaulted to 1h)` |
-
-The prompt states the same 5-minute / 7-day bounds to the model, so the clamp is a guard
-rail rather than the normal path.
-
-**Persistence and arming.** `evaluate_and_apply` writes the outcome and the wake-up together
-via `db.touch_rule(rule.id, now, last_result[:400], next_check_at=<iso>,
-next_check_reason=<why[:300]>)`, then calls `engine.arm_next_check`, swallowing any failure.
-`arm_next_check` adds a one-shot `DateTrigger` job with id `eval:rule:<rule_id>`,
-`replace_existing=True` (so the most recent evaluation always wins),
-`misfire_grace_time=3600`, `coalesce=True`. When it fires, `_eval_one_job` calls
-`evaluate_all("self-scheduled", only=rule_id, force=True)`, and that evaluation re-arms the
-next one. `disarm_next_check` removes the job. The rules API clears **both** the job and
-`next_check_at` when a rule's text is edited or recompiled; disabling or deleting a rule
-disarms the job but leaves the stored `next_check_at` in place.
-
-**Re-arm at startup.** `start()` calls `restore_next_checks()` after `reload_rules()`. For
-every enabled, compiled, dynamic rule with a stored `next_check_at`, it parses the ISO
-value, treats a naive value as household-local, and arms `max(when, now + 10s)` — anything
-already overdue is nudged a few seconds out rather than dropped, so a restart cannot
-silently lose a pending check.
-
-**Safety net.** A single `eval:tick` job runs `evaluate_all("tick")` for whatever is due,
-catching rules with no wake-up armed (freshly created, or a job lost to a crash between
-arming and firing). Its cadence is `settings.eval_interval_min` (default 10) and
-`_eval_trigger` anchors it to the wall clock, not to process start — an interval counted
-from boot puts an hourly tick at 22:47, 23:47 …, which makes "when did it last check?"
-unanswerable. Periods that divide the hour become `CronTrigger(minute="*/n")`; whole-hour
-periods become `CronTrigger(hour=..., minute=30)` — deliberately offset from `:00`, since
-rules self-schedule and sources poll on the hour and three paths were landing on the same
-rule in the same minute; anything else falls back to an `IntervalTrigger`.
-
-### `is_due` vs `wakeable_early`
-
-Both are pure functions of `rule.next_check_at` (missing or unparseable ⇒ `True`; naive ⇒
-read as UTC).
-
-* `is_due(rule, now)` — `now >= next_check_at`. While that timestamp sits in the future the
-  rule is deliberately asleep and nothing, not the tick and not a source refresh, wakes it;
-  that is what makes "no need to check while he's at school" actually hold instead of being
-  overridden by the hourly Atom poll.
-* `wakeable_early(rule, now)` — `(next_check_at - now) <= EARLY_WAKE_WINDOW` (2 hours). New
-  data may pull a rule forward only if it was about to look anyway. The early wake exists
-  for the rule *waiting* on the data (Luke finishing at 16:52, collected at 17:00, acted on
-  at 18:00 was the bug), which checks hourly and so is minutes away; a rule that has said
-  "on track, don't check again until tomorrow at 4pm" has answered its question and would
-  only pay ~20k tokens to be told the same thing.
-
-`evaluate_all` admits a rule when `force`, or `is_due(r)`, or `on_data_change and
-wakeable_early(r)`. `on_data_change` is passed by the adapter registry as the source's
-`changed` flag after a successful collection, and the registry clears that flag only after a
-sweep that actually happened — `evaluate_all` has refusal paths that return rather than
-raise. `force=True` comes from exactly one place — the rule's own wake-up job
-(`engine._eval_one_job`). The "Evaluate now" button does **not** go through `evaluate_all` at
-all: `evaluate_one` applies the stale-data guard and evaluates the single rule directly.
-
-Before any decision, `_await_collection` awaits `registry.ensure_fresh()`: a rule's wake-up
-and the source poll it depends on are both hour-anchored and fire together, and the
-evaluator reads *stored* state, so without the wait a rule acts a full cadence late. Waiting
-here also covers a slow scrape, a restart mid-cycle, and an overdue poll.
-
-### The duplicate-evaluation guard
-
-Three schedules legitimately land on the same minute — the rule's own wake-up, the
-safety-net tick, and a source refresh — and each read `is_due` before any of them had
-written an answer, so one 08:00 produced three concurrent LLM calls that disagreed in the
-log. `_evaluate_guarded` closes that:
-
-1. Take the per-rule `asyncio.Lock` from `self._locks` (one in-flight evaluation per rule).
-2. Re-read the row from the DB (`fresh`), so the losers see the winner's write.
-3. If `fresh.last_fired_at` is less than `_MIN_GAP_SECONDS` (60) ago, log and return `None`.
-   This check runs even under `force`.
-4. Re-check dueness against the fresh row under the same admission rule the caller was let
-   in with (`force`, or `is_due`, or `on_data_change and wakeable_early`), else return
-   `None`.
-
-Accepted narrow limitation, noted in the registry: a rule that evaluated on pre-change data
-less than 60s before a sweep is deduped here and catches up on its own next check.
-
-### Refusing to act on stale data
-
-Dynamic rules flip real network switches, so they must never run on offline sample data.
-This is not hypothetical — an expired Atom session made the adapter serve fixtures ("5
-islands all-time" against a real 403), the run was logged as a success, and the rule kept
-the kids blocked after Luke had finished his work.
-
-`stale_sources()` walks every **enabled** configured source and reports it as untrustworthy
-when:
-
-| Condition | Reported `why` |
-|---|---|
-| no `state:<key>` in the KV store | `no data collected yet` |
-| stored state does not parse | `unreadable stored state` |
-| `data_quality.live is not True` | `data_quality.note`, else `not live data` (plus `collected_at`) |
-
-In `evaluate_all`, after `_await_collection` and before any LLM call: if anything is stale,
-every candidate rule gets `touch_rule(... "skipped (<tag>): source data is not live —
-<note>"[:400] ...)` **preserving its existing `next_check_at`/`next_check_reason`** (so the
-pending wake-up is not lost), one `ok=False` audit line is written against
-`evaluator/rule_eval/all-dynamic`, a warning is logged, and the call returns `[{"skipped":
-"source data is not live", "sources": [...]}]`. Leaving the switches where they are is the
-lesser harm. `evaluate_one` applies the identical guard before its snapshot, because relying
-on the model to notice a warning in the payload is not a safety mechanism.
-
-`build_world` additionally injects a `DATA_WARNING` block naming the stale sources — belt
-and braces beside the hard guard. Since both gated entry points return before the model is
-called, that block reaches the model only through the dry-run path in the rules API, which
-calls `build_world` + `evaluate_rule` directly and applies nothing.
-
-
----
+`RuleCompiler.compile_fallback(text)` (`warden/rules/compiler.py`) reads a plain clock +
+allow/block sentence into a `CompiledRule`; `describe.from_parsed` turns that into a draft
+with a picked trigger, `rule: always` and a picked outcome. The splitter uses it when there is
+no model, and first boot uses it to seed `warden.yaml`'s `rules:` — a seed it cannot read
+arrives disabled with its sentence in the rule box. `RuleCompiler` is otherwise the model
+client (`complete_json`, journalled verbatim).
 
 ## Writing a source adapter
 
@@ -907,7 +845,7 @@ therefore only happen when a caller explicitly asks for `live=False`.
 | `live` | `False` | data came from the real source, not fixtures |
 | `items` | `[]` | normalised `Item[]`, deduped centrally on `external_id` |
 | `signals` | `[]` | derived `Signal[]` |
-| `state` | `{}` | the "state of play" the dynamic evaluator reasons over |
+| `state` | `{}` | the "state of play" the rules reasons over |
 | `next_cursor` | `None` | opaque; stored only when not `None` |
 | `detail` | `""` | one-line summary for the run log and the Sources card; the hub synthesises one if empty |
 
@@ -918,8 +856,8 @@ actually means.
 
 #### `state` — the LLM's view
 
-`state` goes into `kv["state:<key>"]` verbatim and reappears as `world["sources"][<key>]` in
-the evaluator prompt (`RuleEvaluator.build_world`). It is free-form; put structured facts
+`state` goes into `kv["state:<key>"]` verbatim and reappears under `sources.<key>` in the
+judge's slice of the `FactSnapshot` (`warden/rules/v2/facts.py`). It is free-form; put structured facts
 there rather than only in prose items. Atom's carries `today`, `week_to_date` (with a nested
 `target` block), `last_active_day`, `recent_days_minutes`, `assignments_parent_set`,
 `attainment`, `recent_mock_tests`.
@@ -927,17 +865,16 @@ there rather than only in prose items. Atom's carries `today`, `week_to_date` (w
 Two hub conventions attach to it:
 
 - **`state["data_quality"]` is mandatory in practice.** Shape: `{"live": bool,
-  "collected_at": <iso>, "note": <str>}`. `RuleEvaluator.stale_sources()` treats any enabled
-  source whose stored `data_quality.live` is not exactly `True` as untrustworthy and **skips
-  every dynamic rule in the system**, not just rules touching that source. A new adapter
-  that stores state without it silently freezes the rules engine. `list_sources()` reads the
+  "collected_at": <iso>, "note": <str>}`. `FactSnapshot.stale_among()` treats a source whose stored `data_quality.live` is not
+  exactly `True` as untrustworthy, and any rule whose facts come from it is **refused**
+  (nothing applied). A new adapter that stores state without it silently freezes every rule
+  that reads it. `list_sources()` reads the
   same two fields for the red "Not live data" banner.
 - **Change detection strips clocks.** `Db.record_state_snapshot` hashes the state with
   `now`, `collected_at`, `fetched_at` and `generated_at` removed at any depth, and archives
-  a snapshot only when the hash moves. The return value is load-bearing: it sets the
-  registry's `_changed_since_eval[key]` flag, which is what wakes a rule that was about to
-  look. Put a timestamp anywhere else in `state` and every poll looks like a change, which
-  is the same as no changes ever.
+  a snapshot only when the hash moves. It also feeds the verdict cache
+  (`db.latest_state_hash`): put a timestamp anywhere else in `state` and every poll looks
+  like a change, so no verdict is ever re-used.
 
 The hub also injects `state["documents"]` before storing, if any items carried readable
 attachments (below).
@@ -1031,13 +968,13 @@ From `CollectResult` in `base.py`:
 From the Atom adapter's `collect`, on the live-fetch exception path:
 
 > Do NOT fall back to fixtures here. This used to look like a successful run carrying sample
-> data ("5 islands all-time" against a real 403), and a dynamic rule acted on it — keeping
+> data ("5 islands all-time" against a real 403), and a rule acted on it — keeping
 > streaming blocked after Luke had actually done his work. A failed live fetch is a failure,
 > and the last known-good state stays untouched.
 
-And `RuleEvaluator.stale_sources`, the backstop:
+And the engine's refusal (`FactSnapshot.stale_among`), the backstop:
 
-> Dynamic rules flip real network switches, so they must never run on the offline sample.
+> Rules flip real network switches, so they must never run on the offline sample.
 > This is not hypothetical: an expired Atom session made the adapter serve fixtures ("5
 > islands all-time" against a real 403), the run was logged as a success, and the rule kept
 > the kids blocked after Luke had finished his work.
@@ -1110,9 +1047,9 @@ the same task.
 Joining ignores the joiner's `live` argument — pressing "Fixtures" while a live collection
 is running returns the live run.
 
-`collect_now` collects and persists only; it must never call back into the evaluator, or
-`evaluate → wait for data → evaluate` becomes a cycle. Rule evaluation happens one level up,
-in `run_source`.
+`collect_now` collects and persists only; it must never call back into the rules, or
+`evaluate → wait for data → evaluate` becomes a cycle. Rules hear about new data only
+through the signals it emits.
 
 ### `ensure_fresh()` — the collect-before-evaluate barrier
 
@@ -1120,8 +1057,8 @@ in `run_source`.
 async def ensure_fresh(self, timeout: Optional[float] = None) -> list[str]
 ```
 
-Called by `RuleEvaluator._await_collection`, immediately before the stale check and the
-sweep — data first, decisions second. It blocks until every enabled source's stored data is
+Called by `RuleEngine._await_collection` before a clock-driven look at a rule that reads a
+source — data first, decisions second. It blocks until every enabled source's stored data is
 as current as its schedule says it should be:
 
 - a collection already in flight is awaited (the common case — the hourly poll and a rule's
@@ -1131,7 +1068,7 @@ as current as its schedule says it should be:
 
 Sources are done **one at a time**: they are scrapes, and two browser logins at once is a
 worse failure than a few seconds of extra wait. Each is bounded by `timeout`, default
-`settings.collect_wait_sec` (`WARDEN_COLLECT_WAIT_SEC`, 180s); on expiry the evaluator
+`settings.collect_wait_sec` (`WARDEN_COLLECT_WAIT_SEC`, 180s); on expiry the rule
 judges the data already stored and leaves the collection running. Returns the keys waited
 on.
 
@@ -1156,14 +1093,8 @@ which shows up as the rule acting a whole cadence late.
    signal `bus.emit` + `emit_signal_update` → store `next_cursor` if not `None` → read
    documents → merge into `state` → store `state` → `record_state_snapshot` → `finish_run` →
    `audit` → `after_change("source")`
-3. if `run.ok` and an evaluator exists — `evaluate_all(f"source:{key}",
-   on_data_change=changed)`.
-
-`changed` is the archived-snapshot flag. It is peeked and cleared only after a sweep that
-really happened, because `evaluate_all` has refusal paths that return rather than raise
-(stale data, no LLM backend) and a `CancelledError` that `except Exception` never sees. It
-is not a blanket force: it wakes a rule that was about to look, and leaves a rule that has
-deliberately slept until tomorrow asleep.
+The registry never calls the rules engine. The signals emitted in step 2 are the only
+channel: the engine wakes exactly the rules whose plan watches a signal that changed.
 
 Documents are read **before** the state is stored, so their digests land in the same
 state-of-play the rules reason over rather than a cycle behind.
@@ -1190,7 +1121,7 @@ then keeps the last good number instead of falling back years. Atom's `_resolve_
 implements exactly that precedence.
 
 `set_target` / `clear_target` (`PUT` / `DELETE /api/sources/{key}/target`) both call
-`refresh_after_target_change(key)`, which sets `_changed_since_eval[key] = True` and fires a
+`refresh_after_target_change(key)`, which fires a
 background re-collection — nothing in the data moved but the bar did, and the daily share is
 derived from the weekly number, so the new target must bite now rather than at the next
 hourly poll. The task is held in `_background` so the loop cannot garbage-collect it
@@ -1257,7 +1188,7 @@ with `ctx.audit(...)` then `ctx.after_change(...)`.
 
 ### REST endpoints
 
-Verified live on **AdGuard Home v0.107.78**. HTTP Basic auth, credentials from `Settings`;
+Verified live on **AdGuard Home v0.107.78**; the query-log reads on **v0.107.79**. HTTP Basic auth, credentials from `Settings`;
 the auth tuple is keyed on the username alone, so an empty `ADGUARD_USER` means no auth
 header at all regardless of `ADGUARD_PASS`. One lazily-opened `httpx.AsyncClient` per
 `AdGuardClient`, `Timeout(10.0, connect=5.0)` — the short connect timeout keeps an
@@ -1266,13 +1197,16 @@ unreachable box from stalling boot or probe.
 | Endpoint | Used by | Notes |
 | --- | --- | --- |
 | `GET /control/status` | `get_status` | `{version, protection_enabled, running, …}`; also the liveness probe |
-| `GET /control/clients` | `get_clients`, `get_client` | returns the `clients` array only — `auto_clients` are DHCP guesses and are ignored |
+| `GET /control/clients` | `get_clients`, `get_client`, `get_clients_payload` | `get_clients` returns the `clients` array only; `get_clients_payload` also returns `auto_clients` (`{ip, name, source}`, source rDNS/ARP/DHCP/etc/hosts/WHOIS, one name per address, often `""` for ARP) — the only per-device name for anything without a client of its own |
 | `POST /control/clients/update` | `set_client_services` | body `{"name": <existing>, "data": <full client>}`; **overwrites the whole client** |
 | `POST /control/clients/add` | `add_client` | body is a full client object |
 | `GET /control/filtering/status` | `get_user_rules` | returns `(user_rules, enabled)` |
 | `POST /control/filtering/set_rules` | `set_user_rules` | body `{"rules": [...]}`; **replaces the whole list** |
 | `POST /control/protection` | `set_protection` | body `{"enabled": bool}`; whole-network |
-| `GET /control/blocked_services/all` | `get_blocked_services_catalog` | catalogue of the 136 blockable services |
+| `GET /control/blocked_services/all` | `get_blocked_services_catalog` | `[{id, name, icon_svg, rules[], group_id}]` — 136 services on v0.107.78, 139 on v0.107.79; never hard-code the count |
+| `GET /control/querylog` | `get_querylog(limit, older_than="")` | newest-first rows: the whole in-memory buffer (`size_memory`, default 1000), then the saved file, cut to `limit`. Only `limit` and, when catching up, `older_than` are sent. `older_than` must be a `time` AdGuard returned, **echoed verbatim** — its file seek matches an exact nanosecond or answers an empty page. Never `offset` (it lifts the 50k-line scan cap). Returns `{data, oldest}` |
+| `GET /control/querylog/config` | `get_querylog_config` | `{enabled, interval (ms), anonymize_client_ip, ignored[], ignored_enabled}` — the ignore list does nothing while `ignored_enabled` is false |
+| `GET /control/stats` | `get_stats` | 24h counters; `top_clients` is `[{address: lookups}, …]` |
 
 **GET-merge-PUT** applies to the two endpoints that overwrite whole objects — despite the
 name, both are POSTs:
@@ -1289,9 +1223,12 @@ name, both are POSTs:
 
 `Backend` (the protocol `service.py` codes against) covers `get_status`, `get_clients`,
 `get_client`, `get_user_rules`, `set_client_services`, `add_client`, `set_protection`,
-`add_user_rule`, `remove_user_rule`, `close`. `set_user_rules` and
-`get_blocked_services_catalog` exist on both concrete backends but are outside the protocol,
-so nothing reaches them through the service. `add_client` is in the protocol but
+`add_user_rule`, `remove_user_rule`, `close`, and — read-only, for the query-log collector —
+`get_blocked_services_catalog`, `get_clients_payload`, `get_querylog`,
+`get_querylog_config` and `get_stats`. `set_user_rules` exists on both concrete backends but is
+outside the protocol. `FakeAdGuard`'s query log, runtime clients and stats start **empty** and
+nothing in Warden fills them, so an auto-mode boot that fell back to the fake never invents
+traffic; its catalogue carries one stand-in rule (`||<id>.com^`) per configured service. `add_client` is in the protocol but
 `AdGuardService` never calls it — provisioning happens out of band.
 
 ### Canonical service-state model
@@ -1324,9 +1261,8 @@ ServiceToggle(
   shows the truth rather than the average. `blocked_on` is deliberately emptied when
   `blocked` is true, where it would be redundant.
 - The reason the split rides alongside instead of becoming a third state: `state` is what
-  the evaluator sees. `RuleEvaluator.build_world` sends the model `adguard_switches =
-  [{group, service, state}]` and nothing else, and its idempotence rule ("do not return an
-  action whose target is already in the wanted state") is written against those two values.
+  the rules see. The resolver and `Outcomes.needs_change` (which skips a write that would
+  change nothing) work against `{group, service, state}`.
   `mixed`/`blocked_on` are consumed only by the dashboard (`web/static/js/app.js`).
 - **No clients in the group** — `existing` empty: `blocked = s.id in group.default_blocked`,
   i.e. fall back to configured intent; `blocked_on` stays `[]` and `mixed` stays `False`.
@@ -1419,6 +1355,10 @@ stale copy.
 | `async list_rules() -> list[str]` | — | AdGuard user rules (the `enabled` flag is discarded) |
 | `async add_rule(rule: str) -> None` | — | |
 | `async remove_rule(rule: str) -> None` | — | |
+| `async query_log(limit: int, older_than: str = "") -> dict` | — | `{data, oldest}`; read-only |
+| `async query_log_config() -> dict`, `async stats() -> dict` | — | read-only pass-throughs |
+| `async blocked_services_catalog() -> list[dict]` | — | AdGuard's live catalogue, rules included |
+| `async directory() -> dict` | — | `{clients, auto_clients, groups: {client name: Warden group}}` from ONE `/control/clients` read; `groups` is `_resolve_clients`, the same membership `list_devices` uses |
 
 **Where the exemption is enforced.** Only `_apply(group, svc_ids, state)`, the shared body
 of `set_service` and `set_group`, calls `self.active_overrides()`. Per group member it skips
@@ -1471,6 +1411,100 @@ GET-merge-PUT.
 
 
 ---
+
+## Query log — who tried what
+
+`warden/querylog.py` — `QueryLogCollector`, started last in the lifespan and stopped first.
+It answers "which devices have been trying YouTube / Netflix / TikTok?", which AdGuard's own
+Query Log could not: on this network that log was a ~1000-row memory buffer (about a minute
+of traffic), thrown away whole whenever its disk write failed (the disk filled in Sep 2026),
+with every device in 10.7.11.0/26 named after that catch-all client and 88% of rows one
+machine looking up a crypto exchange.
+
+**Read-only and quiet.** It only ever GETs (`/control/querylog`, `/control/querylog/config`,
+`/control/stats`, `/control/clients`, `/control/blocked_services/all`). It never audits, never
+emits a signal, never calls `after_change` — a 15-second poller must not fill the feed or wake
+the rules — and it logs only on the transition into and out of failing. A `logging.Filter` on
+the `httpx` logger drops its `/control/querylog` and `/control/stats` request lines, which
+would otherwise be 5,760 identical INFO lines a day. In fake mode (`ctx.adguard.mode !=
+"live"`) a poll does nothing and `status().state` is `fake`.
+
+**One poll** (`poll_once`, every `querylog.poll_seconds`):
+
+1. Refresh, each on its own clock and keeping the last good copy on failure: the catalogue →
+   `ServiceMatcher` (6 h), the client directory → name index (5 min), AdGuard's log config
+   (10 min). **With no catalogue at all the poll fails and reads nothing** — an allowed
+   YouTube lookup can't be recognised without it, and a row consumed now is never read again;
+   the rows wait in AdGuard's buffer instead.
+2. `_fetch`: `GET /control/querylog?limit=N`, newest first. If the newest row of the previous
+   poll (`newest_key`) is on the page, done. If not and the page was full, it was a burst or a
+   restart: re-read with `limit=1500` (`BEYOND_MEMORY`, more than the buffer holds) so the page
+   ends in the saved file, then, while still full of rows newer than anything seen, page back
+   with `older_than=<oldest>` echoed verbatim (up to 20 × 1000 rows) until that row turns up.
+   Only a file row's timestamp is ever sent — AdGuard's file seek finds nothing for a memory
+   row's. If the row never turns up, the stretch is a **gap**.
+3. `_ingest`: a row counts once. The key is a hash over `time|client|client_id|name|type|class|
+   elapsedMs` — `time` alone is neither unique nor ordered, because AdGuard stamps a row
+   before taking its lock. Rows older than `max_seen − overlap` (overlap = max(120 s,
+   3 × poll)) are skipped as already counted or stale — and only rows inside that horizon can
+   move `max_seen`, so a stale file tail can never set it; on the very first run the horizon is
+   one hour back. `max_seen` is never allowed more than `CLOCK_SLACK` (60 s) past Warden's own
+   clock, so AdGuard's clock stepping back can't hide an hour of rows. A gap is recorded only
+   once something newer than it has turned up (an empty page is as likely a quiet minute),
+   from `max_seen` to the first fresh row, into both the short `gaps` list and the per-hour
+   `missed` tally.
+4. `_count`: every row adds to its address's `lookup_devices` tally and fingerprint hints;
+   a row that names a watched service also adds to that hour's `service_hits` bucket.
+   The service is AdGuard's own `service_name` when it blocked the row as a service (recorded
+   even for an unwatched service — it was blocked *as* that), else `ServiceMatcher.match` —
+   unless the host matches `BACKGROUND_HOSTS` or `querylog.ignore_hosts` (fnmatch): the App
+   Store under `itunes.apple.com`, Edge/Office config under `skype.com` and
+   `teams.microsoft.com`, Windows Game Bar's Xbox Live sign-in, and the advertising pixels
+   websites embed (`analytics.tiktok.com`, `tr.snapchat.com`, `ct.pinterest.com`,
+   `connect.facebook.net`, …). Checked against a night of this network's traffic: without it
+   every iPhone "tried Apple TV" and any browser that visited a shop "tried TikTok".
+5. Every 60 s `flush()` writes the buckets, the devices and `querylog:cursor` in **one
+   transaction** (`DB.querylog_flush`). Hourly, `prune_querylog` drops hours and addresses
+   older than `keep_days`.
+6. The next page size adapts: three polls' worth of new rows, between 200 and 1000.
+
+After a restart only the high-water mark is known (the seen-key set is not saved — at 7 q/s
+it would be ~30 KB rewritten every flush), so rows at or before it are skipped until the
+overlap has passed. The cost is the odd row stamped a millisecond early and read late.
+
+**Outcome of a lookup** (`outcome`): `FilteredBlockedService`, `FilteredParental`,
+`FilteredSafeBrowsing` and a custom rule (`FilteredBlackList` with `filter_list_id` 0) are
+`blocked`. `FilteredBlackList` from any subscribed list is `tracker` — Netflix's
+`nrdpNN.logs.netflix.com` dropped by the AdGuard DNS filter is its telemetry going nowhere,
+not Netflix being blocked. `FilteredSafeSearch` is `restricted`. A rewrite answering
+NXDOMAIN/REFUSED/0.0.0.0/`::` is `blocked`. Everything else is `allowed`.
+
+**Matching** (`ServiceMatcher`) ports urlfilter's rules as they apply to a bare hostname:
+`||d^` = d or any subdomain and `|d^` = exactly d (~98% of the catalogue, dictionary
+lookups); `*` any run of characters including dots; `^` end of name; `||d` without `^` a prefix
+at a label boundary — so `||espn.in` takes `espn.info`, faithfully; `/re/` a regex against the
+host; `$denyallow=a|b` not for a, b or their subdomains; a positive `$dnstype` list never
+matches a name check and `~TYPE` is ignored; `@@` rules and rules containing whitespace
+(`||slack-files.com ^`) never match. Ties go to the more specific rule — exact > longest
+suffix > pattern > a rule with options (the `||amazonaws.com^$dnstype=~CNAME` catch-all) —
+then `SERVICE_PRIORITY` (amazon_streaming over amazon, wechat over qq, …). A `||d` rule
+without `^` also ranks as a suffix for `d` and its subdomains, so Valorant's
+`||valorant.scd.riotcdn.net` beats Riot's `||riotcdn.net^`. Only watched
+services are compiled: Warden's own `services:`, `querylog.watch_services`, and every service
+in `querylog.watch_groups`, minus `ignore_services`.
+
+**Fingerprints** (`LOOKS_LIKE`): substring signatures with a weight per lookup — a Samsung TV's
+`samsungcloudsolution.*` is worth 10, `xboxlive.com` 3 (every Windows PC with the Xbox app asks
+too), `push.apple.com` 1. A label needs at least 3 lookups; the highest weighted score wins.
+`ENCRYPTED_DNS` (lookups of `dns.google`, `cloudflare-dns.com`, `dns.quad9.net`, …) is counted
+apart: it says what a device is doing — about to send its lookups where AdGuard never sees
+them — not what it is.
+
+**What it cannot see.** Anything that never asks AdGuard: devices with a DNS server of their
+own (Chromecast and Google TV devices are known to try 8.8.8.8), DoH/DoT in a browser or OS,
+iCloud Private Relay; hosts on AdGuard's querylog `ignored` list while it is enabled; clients
+with `ignore_querylog`; and every row, for per-device purposes, if `anonymize_client_ip` is on.
+The page lists the silent addresses and flags the encrypted-DNS attempts for that reason.
 
 ## Host control
 
@@ -1619,7 +1653,7 @@ to 300 chars, sets `ok = (exit code == 0)`, writes an audit row (actor `who`, ki
 `host_service`, target `<id>=running|stopped`), clears the cache entry, logs a warning on
 non-zero exit, and returns `{"id", "requested", "ok", "detail"}`. The caller names itself
 because the same lever is pulled from three places — a person at the switch
-(`user:<account>`), a scheduled rule and the dynamic evaluator (both `rule:<id>`) — and the
+(`user:<account>`), and a rule (`automation:<id>`) — and the
 feed is unreadable if the nightly Plex stop claims to have been a person. `ok` reflects the
 command's exit status only — it does not re-probe to confirm the service actually reached
 that state.
@@ -1678,37 +1712,31 @@ switches, using the reserved group name **`_host`** and the service id:
 rule writing that switch.
 
 The comment at the pin site states the intent: *"a manual start/stop of a whole-house
-service is a hold like any switch flip: the dynamic evaluator must not flip it back (movie
+service is a hold like any switch flip: a rule reacting to data must not flip it back (movie
 night stays a movie night)"*.
 
 Held services are enforced in three places:
 
-- `RuleEngine._execute` (`set_host_service`): when `fired_by == "signal"`, a hold on
-  `("_host", service)` returns the note `"spared: manual hold"` and nothing runs; when
-  `fired_by == "reset"` (cron, or a human pressing Run now) the pin is cleared **before**
-  the write.
-- `RuleEvaluator.apply`: a held service is skipped, recorded as `host:<id>` in the withheld
-  list, and audited — so "why didn't the rule stop Plex?" has a visible answer.
+- `Dispatcher.execute` (`set_host_service`): when `fired_by == "signal"` (a rule whose hold
+  policy is `respect`), a hold on `("_host", service)` returns the note `"spared: manual
+  hold"` and nothing runs; when `fired_by == "reset"` (a clock rule, or a person pressing
+  Run now) the pin is cleared **before** the write. The spared note appears in the rule's
+  evaluation and in Activity.
 - The dashboard card shows a "✋ manual" badge sourced from `store.holds["_host/<id>"]`.
 
 ### The `set_host_service` rule action
 
 Schema (`warden/rules/schema.py`): `{"kind": "set_host_service", "service": "<managed
-service id>", "running": <bool>}` — part of the discriminated `Action` union, so it is
-available to both the compiled-AST engine and the LLM evaluator.
+service id>", "running": <bool>}` — part of the discriminated `Action` union, so a rule's
+outcome can pick it or a written outcome can resolve to it.
 
-- **Compilation**: `build_vocabulary` exposes every managed service as `host_services` (id,
-  name, description); `Vocabulary.prompt_reference()` prints them under a header warning
-  they are "real processes; stopping one affects EVERYONE in the house, not a group — only
-  use when the rule clearly means the service itself."
-- **Evaluation**: `RuleEvaluator.action_catalog` offers one entry per managed service with
-  the note "GLOBAL — stops/starts the actual service for EVERYONE in the house and ends
-  anything mid-stream. Only use it if the rule explicitly asks for it." `_parse_actions`
-  accepts the action only if `config.managed_service(sid)` resolves, so a hallucinated id is
-  dropped silently.
-- **Execution**: `RuleEngine._execute` raises `ValueError(f"unknown managed service:
+- **Resolution**: `Outcomes.catalog` offers one entry per managed service with a GLOBAL
+  warning ("starts/stops the real service for EVERYONE in the house … only if the outcome
+  plainly asks for it"). `parse_actions` accepts the action only if
+  `config.managed_service(sid)` resolves; a hallucinated id is dropped and reported.
+- **Execution**: `Dispatcher.execute` raises `ValueError(f"unknown managed service:
   {sid}")` for an unknown id and `RuntimeError("host control not available")` if `ctx.hosts`
-  is `None`; both are caught by `run_rule` and audited `ok=false`. The audit description is
+  is `None`; `Outcomes.apply` records either as an `error` result on the evaluation. The audit description is
   `"<id>=running|stopped (whole house)"`.
 - **Quick actions**: a `QuickActionStep` may carry `host_service` + `running` instead of
   `service`/`group`. Such a step pins `_host/<id>` the same way, and — per the code comment
@@ -1732,7 +1760,7 @@ environment beats the one in `.env`.
 
 ### Part 1 — `config/warden.yaml`
 
-Eleven top-level keys, all parsed by `warden/config.py:load_config`. `groups`, `sources` and
+Fourteen top-level keys, all parsed by `warden/config.py:load_config`. `groups`, `sources` and
 `hosts` are maps keyed by name and flattened into lists (the key becomes `name`, or `key`
 for a source); everything else is a list. The models are pydantic v2 with the default
 `extra="ignore"`, so a misspelled field is dropped silently rather than rejected.
@@ -1750,6 +1778,30 @@ for a source); everything else is a list. The models are pydantic v2 with the de
 | `quick_actions` | list | One-tap Dashboard presets |
 | `hosts` | map of name → host | Machines reachable over SSH |
 | `managed_services` | list | Services on those hosts Warden can start/stop |
+| `unmanaged` | list of names | AdGuard clients Warden never writes, whatever their tags (the Shield) |
+| `network` | map | The device watch: `leases_host` (a `hosts:` entry, pfSense), `poll_seconds`, `silent_hours`, `generic_hostnames` |
+| `practice` | map | The Numbers page's day: `daily_target` (numbers right) → `practice.<subject>.numbers_done_today`; `check_refresh` (sources "check now" re-collects) and `check_cooldown_seconds` |
+| `handwriting` | map | The scanned page: `subject`, `inbox` (+ share creds env names), `every_days`, `writing_decides` (code default true; false here), `question_decides` (default false), `date_within_lines`, `min_words`, `repeat_similarity`, `task: {kind, passages, passages_file, copy_share, copy_match, writer (file\|model), start_day, start_words, grow_words, question}` |
+| `querylog` | map | The Attempts collector: what it watches and for how long (below) |
+
+#### `querylog`
+
+```yaml
+querylog:
+  enabled: true            # false = no polling; what was counted stays readable
+  poll_seconds: 15         # AdGuard's buffer is ~1000 rows; stay well inside it
+  keep_days: 30            # retention of service_hits / lookup_devices, and the page's max window
+  watch_groups: [streaming, gaming, social_network, dating, gambling, ai, messenger]
+  watch_services: []       # extra AdGuard service ids, any group
+  ignore_services: []      # ids never recorded
+  ignore_clients: []       # addresses never recorded
+  ignore_hosts: []         # hostnames (fnmatch) never attributed, on top of BACKGROUND_HOSTS
+```
+
+`QueryLogConfig` in `warden/models.py`. The groups are AdGuard's own catalogue groups;
+`cdn`, `hosting`, `privacy`, `software` and `shopping` are left out of the default because
+their rules (every `*.amazonaws.com`, every Cloudflare name) match nearly every device all day.
+Warden's own `services:` are always watched. Like everything here it is read once at boot.
 
 #### `adguard`
 
@@ -1836,7 +1888,7 @@ subjects:
 ```
 
 Contexts resolve by today's date to the subject's current label (`registry.py:333`,
-`reminders.py:252`) and are passed to the dynamic evaluator. In the reminders path the
+`reminders.py:252`) and are passed to the rules' judge. In the reminders path the
 portal's own class name wins and config contexts are the offline fallback.
 
 #### `sources`
@@ -2025,13 +2077,12 @@ Every `os.getenv` / `os.environ` read under `warden/`. Eighteen of them land in 
 | `WARDEN_LLM` | `llm_backend` | `auto` | `auto` | `auto \| api \| cli \| off` |
 | `WARDEN_CLAUDE_CLI` | `claude_cli` | `claude` | `claude` | Resolved with `shutil.which` when deciding the backend |
 | `WARDEN_LLM_MODEL` | `llm_model` | `claude-haiku-4-5-20251001` | same | |
-| `WARDEN_EVAL_MODEL` | `eval_model` | `""` (= use `llm_model`) | `claude-sonnet-5` | **Differs** — the shipped example points the dynamic evaluator at a stronger model |
+| `WARDEN_EVAL_MODEL` | `eval_model` | `""` (= use `llm_model`) | `claude-sonnet-5` | **Differs** — the shipped example points the rule judge at a stronger model. `WARDEN_PLAN_MODEL` / `WARDEN_JUDGE_MODEL` / `WARDEN_RESOLVE_MODEL` override per part (empty = defaults) |
 | `WARDEN_HOST` | `host` | `0.0.0.0` | `0.0.0.0` | Also set in the Dockerfile |
 | `WARDEN_PORT` | `port` | `8080` | `8080` | Parsed with `int()` — a non-numeric value raises at startup. The port Warden *listens* on; `docker-compose.yml` publishes it as `80:${WARDEN_PORT}`, so a container install answers on port 80 while the process inside stays unprivileged |
 | `WARDEN_DB` | `db_path` | `warden.db` | `warden.db` | Relative to the process CWD. Dockerfile sets `/app/data/warden.db`; see below |
 | `WARDEN_TZ` | `tz` | `Europe/London` | `Europe/London` | Timezone for both schedulers |
-| `WARDEN_EVAL_INTERVAL_MIN` | `eval_interval_min` | `10` | `60` | **Differs** — safety-net tick; dynamic rules normally schedule their own next check |
-| `WARDEN_COLLECT_WAIT_SEC` | `collect_wait_sec` | `180` | `180` | How long an evaluation waits for a running or overdue collection before deciding without it |
+| `WARDEN_COLLECT_WAIT_SEC` | `collect_wait_sec` | `180` | `180` | How long a rule's clock-driven look waits for a running or overdue collection before deciding without it |
 | `WARDEN_USERS` | `auth_users` | `""` | *(empty)* | The accounts allowed to change things: `cliff:pw1,claire:pw2`. First colon splits; usernames match `[A-Za-z0-9._-]{1,64}` and are case-insensitive |
 | `WARDEN_USERNAME` | `auth_username` | `admin` | `admin` | |
 | `WARDEN_PASSWORD` | `auth_password` | `""` | *(empty)* | The older single account. Empty **and** `WARDEN_USERS` empty disables the gate entirely |
@@ -2054,12 +2105,10 @@ four above are what the shipped config names.
   placeholders present the probe runs, fails to authenticate, and falls back to fake anyway
   — the same outcome, one wasted HTTP call, and a "creds are configured" appearance that is
   false.
-* `WARDEN_EVAL_MODEL=claude-sonnet-5` — the code default is empty, meaning the evaluator
-  shares `llm_model` (Haiku). Copying the example silently upgrades the dynamic evaluator to
-  a stronger, costlier model. That is intentional (the evaluator both judges the rule and
-  computes its own next wake-up), but it is a behaviour change relative to the code default.
-* `WARDEN_EVAL_INTERVAL_MIN=60` — the code default is `10`. Copying the example makes the
-  safety-net sweep six times less frequent.
+* `WARDEN_EVAL_MODEL=claude-sonnet-5` — the code default is empty, meaning the judge shares
+  `llm_model` (Haiku). Copying the example upgrades the judge to a stronger, costlier model.
+  That is intentional (judging a week of progress is the hard call), but it is a behaviour
+  change relative to the code default.
 * `WARDEN_DB=warden.db` — matches the code default but **contradicts the Dockerfile**, which
   sets `/app/data/warden.db` so the SQLite state lands in the `./data` bind mount.
   `docker-compose.yml` uses `env_file: .env`, and Compose's env_file takes precedence over
@@ -2088,20 +2137,11 @@ Every method in `db.py` has a caller. The only unused thing in the module is the
 `_SCHEMA` is re-run on every boot as `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT
 EXISTS`.
 
-**`rules`** — one row per rule, natural-language text plus its compiled form. Written by
-`upsert_rule`, stamped by `touch_rule` after a fire.
-
-| Column | Type | Purpose |
-|---|---|---|
-| `id` | TEXT PK | rule id |
-| `text` | TEXT NOT NULL | the rule as written |
-| `enabled` | INTEGER default 1 | |
-| `compiled` | TEXT | `CompiledRule` JSON; NULL if it never compiled |
-| `compile_error` | TEXT | why it didn't |
-| `source` | TEXT default `'user'` | who authored it |
-| `created_at`, `updated_at` | TEXT | `upsert_rule` sets `created_at` once, `updated_at` every write |
-| `last_fired_at`, `last_result` | TEXT | last evaluation |
-| `next_check_at`, `next_check_reason` | TEXT | when a sleeping dynamic rule next looks, and why |
+**`automations`** — one row per rule. `spec` is the whole `Automation` as JSON; `plan`,
+`verdict` and the last-acted/last-evaluated bookkeeping live in their own columns because
+each is written by a different call at a different moment. **`automation_evaluations`** —
+one row per non-dry firing: status, mode, the decisions, the results. (A database from
+before 2026-09-25 also still holds the old `rules` table; nothing reads it.)
 
 **`signals_latest`** — current value per signal key (`key` PK, `payload` = `Signal` JSON,
 `updated_at`). `SignalBus` warms its in-memory cache from this at boot.
@@ -2118,7 +2158,7 @@ EXISTS`.
 |---|---|---|
 | `id` | INTEGER PK | the id an audit line's `ref` points at |
 | `at` | TEXT NOT NULL | |
-| `purpose` | TEXT | `rule_compile`, `rule_eval:<id>`, `reminders`, `newsletter` |
+| `purpose` | TEXT | `trigger:<id>`, `judge:<id>`, `outcome:<id>`, `describe`, `reminders`, `newsletter` |
 | `backend`, `model` | TEXT | `anthropic-api` / `claude-cli`, and the model id |
 | `system`, `prompt`, `response` | TEXT | exactly what was sent and received (clipped — see retention) |
 | `ok` | INTEGER NOT NULL default 1 | |
@@ -2168,18 +2208,33 @@ The rows themselves stay — the tallies and the signals read counts, and only t
 age out, because a drawing's value is in looking at how this week's 7s are coming along,
 not in keeping March's.
 
+**`service_hits`** — one hour of one address looking up one service. PK `(hour, client,
+service)`; `hour` is the UTC top of the hour (ISO, compares lexically); `allowed`, `blocked`,
+`tracker`, `restricted` counts; `first_seen`, `last_seen`; `domains` = JSON `{hostname:
+lookups}` capped at `HIT_DOMAINS_KEEP` (8); `name` = what the address was called when seen.
+Index `ix_hits_hour`. Written only by `querylog_flush`, which merges into an existing row
+(counts added, domains summed, first/last widened) rather than overwriting it.
+
+**`lookup_devices`** — every address that has asked AdGuard anything: `client` PK, `name`,
+`name_source` (`client` | `DHCP` | `rDNS` | `ARP` | `etc/hosts`), `first_seen`, `last_seen`,
+`lookups`, `hints` = JSON `{label: lookups}` of fingerprint hits. A name and its source are
+written together: an unnamed sighting keeps the last pair rather than mixing them. The page
+uses a stored name only for an address AdGuard doesn't currently know at all — one it knows
+without a name shows as its address, never as whatever it was called under a previous owner.
+
 ### The kv store
 
-Five namespaces, all flat `prefix:…` keys with JSON or raw-string values. Nothing enumerates
+Six namespaces, all flat `prefix:…` keys with JSON or raw-string values. Nothing enumerates
 them — every read is by exact key.
 
 | Key | Value | Written by | Read by |
 |---|---|---|---|
 | `cursor:<source>` | opaque `next_cursor` string from the adapter | `_collect_and_store`, when the adapter returns one | `_build_context` → `SourceContext.since_cursor` |
-| `state:<source>` | the source's latest "state of play", whole | `_collect_and_store`, every run | dynamic evaluator, `/api/sources` (`data_quality.live`), today's-share and published-target lookups, reminders (`state:weduc`, `state:parentpay`) |
+| `state:<source>` | the source's latest "state of play", whole | `_collect_and_store`, every run | the rules' `FactSnapshot`, `/api/sources` (`data_quality.live`), today's-share and published-target lookups, reminders (`state:weduc`, `state:parentpay`) |
 | `target:<source>:<subject>:<YYYY-MM-DD>` | `{islands, note, set_at}` — a parent's weekly override, keyed on the Monday | `set_target` | `get_target`; `clear_target` calls `del_kv` so the source's own published plan takes over again |
 | `doc:<attachment-id>` | the LLM digest of one newsletter PDF | `DocumentReader.process_items` after a successful read | `get_cached` — presence is what stops a 28 MB newsletter being re-read and re-charged |
 | `reminders:weduc:<16 hex>` | the model's reminder reading, plus `_model` | `ReminderBuilder._llm_reminders` | same, on the next page build |
+| `querylog:cursor` | `{max_seen, newest_key, since, gaps[≤10], missed: {utc hour: seconds}}` (48 h of `missed`) | `QueryLogCollector.flush`, **in the same transaction** as the counts it covers | `_load_cursor` on the first poll after boot |
 
 The reminders key hashes the message pool itself (`id`, `sent`, first 200 chars of `body`,
 plus the child's class) and deliberately **not** today's date — `_verify` re-applies the
@@ -2197,8 +2252,7 @@ archive. Both are written in the same block.
 table_info` and `ALTER TABLE … ADD COLUMN` for anything missing. Cheap, idempotent, and it
 fails at startup rather than at query time on an upgraded `warden.db`.
 
-Currently migrated: `rules.next_check_at`, `rules.next_check_reason`, `audit.ref` — all
-TEXT. A `sqlite3.Error` reading a table's info skips that table rather than aborting boot.
+Currently migrated: `audit.ref` and the `practice_attempts` columns. A `sqlite3.Error` reading a table's info skips that table rather than aborting boot.
 
 There is no version stamp, no down path and no backfill — an added column is NULL on
 existing rows. Two belt-and-braces guards cover a row read before `_migrate` could run:
@@ -2224,6 +2278,11 @@ tens of KB.
 - **After the trim.** `GET /api/llm/{id}` returns 404 for a trimmed call ("the log keeps the
   recent ones") while its audit line survives — the summary outlives the transcript by
   design.
+
+`service_hits` and `lookup_devices` are pruned by age: `prune_querylog`, run by the collector
+on its first poll and then hourly, deletes hours (and addresses not seen) older than
+`querylog.keep_days` (30). `automation_evaluations` keeps the last `AUTOMATION_EVAL_KEEP`
+(500) and practice strokes the last `PRACTICE_KEEP_STROKES` (400), as above.
 
 Nothing else is trimmed. `audit`, `signal_history`, `items`, `source_runs`, `state_history`
 and `kv` grow without bound; there is no VACUUM anywhere. The only other deletes are
@@ -2269,13 +2328,10 @@ call has already happened, and bookkeeping must not break the work it describes.
 - The stored `payload` is the state *whole*, clocks included; stripping is for the
   comparison only.
 
-The return value is load-bearing beyond the archive. On True, `SourceRegistry` sets
-`_changed_since_eval[key] = True`, which becomes `evaluate_all(on_data_change=True)` and
-wakes rules that were asleep until their own next check; the flag is cleared only once a
-sweep actually runs (a skipped sweep leaves it set, so a second identical scrape can't
-swallow the wake). "Always changed" is the same as "never changed" for that purpose, which
-is why the clock stripping matters. A target change calls `refresh_after_target_change`,
-which sets the flag by hand — the data didn't move, but the bar it is measured against did.
+The return value only decides whether a snapshot is archived. Rules are not woken by it:
+they are woken by the signals a collection emits, and only when a signal they watch changes.
+A target change calls `refresh_after_target_change`, which re-collects so the derived
+signals are re-emitted against the new bar.
 
 `state_history(source, limit=200)` returns `[{at, state}]` newest-first, served by `GET
 /api/sources/{key}/history`.
@@ -2285,7 +2341,7 @@ which sets the flag by hand — the data didn't move, but the bar it is measured
 A pin records that a parent flipped one switch by hand. Key is `(group_name, service)`;
 `_host` is the pseudo-group for host services started or stopped over SSH.
 
-**Precedence.** While a pin is live the dynamic evaluator may not change that switch: a held
+**Precedence.** While a pin is live the rules may not change that switch: a held
 `set_service` is withheld and named in the audit line, and a held `set_group` is expanded to
 the group's *unheld* switches so the rest still apply. A scheduled rule fired by `"signal"`
 spares holds the same way; one fired by `"reset"` clears the pin and writes — the nightly

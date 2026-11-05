@@ -41,8 +41,8 @@ sys.path.insert(0, str(HERE.parent))
 
 from warden.practice import (  # noqa: E402
     BACKWARDS, BLANK, GLYPHS, MAX_NUMBER, MIN_NUMBER, MIRRORED, NUDGE_MAX_WRONG, PASS,
-    SYMMETRIC, TARGET_DIGITS, TIED, UPRIGHT, DigitVerdict, judge_shape, random_number,
-    should_hold_back, to_words,
+    SYMMETRIC, TARGET_DIGITS, TIED, UNREADABLE, UPRIGHT, WRONG_DIGIT, DigitVerdict,
+    apply_marking_policy, coach, judge_shape, random_number, should_hold_back, to_words,
 )
 
 checks: list[tuple[bool, str, str]] = []
@@ -252,6 +252,65 @@ k = v2.to_json()
 check(k["shape"]["facing"] == MIRRORED and k["claude"]["mirrored"] is False,
       "a disagreement between the two judges survives in the record, both sides intact",
       f"got {k}")
+
+
+# ── what actually counts as wrong ────────────────────────────────────────────
+head("what Warden will and will not mark him down for")
+
+
+def marked(expect: int, verdict: str, read=None) -> DigitVerdict:
+    """Run one finding through the marking policy and hand back the result."""
+    v = DigitVerdict(expect, verdict, read=read, mirrored=(verdict == BACKWARDS))
+    if verdict == BACKWARDS:
+        v.facing = MIRRORED
+    apply_marking_policy(v)
+    if v.verdict != PASS:
+        v.why = coach(v)
+    return v
+
+
+# A reversal is the thing this page is for, and it only counts on the four digits he
+# actually turns round. A backwards 9 is real and is recorded, but he is not marked
+# down for it — it is not what he is here to fix.
+for d in TARGET_DIGITS:
+    check(marked(d, BACKWARDS).verdict == BACKWARDS,
+          f"a reversed {d} is marked wrong — it is one of the four he practises")
+for d in (0, 1, 4, 6, 8, 9):
+    v = marked(d, BACKWARDS)
+    check(v.verdict == PASS, f"a reversed {d} is NOT marked wrong — not one of the four",
+          f"got {v.verdict}")
+    check(v.facing == MIRRORED and bool(v.excused),
+          f"…but the reversed {d} is still recorded, with the reason it was let through",
+          f"facing={v.facing} excused={v.excused!r}")
+
+# The bar on the other six is deliberately low: if it could be the digit, it passes.
+check(marked(5, UNREADABLE).verdict == UNREADABLE,
+      "an unreadable 5 is marked wrong — it is a digit he is drilling")
+check(marked(6, UNREADABLE).verdict == PASS,
+      "an unreadable 6 passes — the bar on the others is low on purpose",
+      f"got {marked(6, UNREADABLE).verdict}")
+
+# Two things are not handwriting judgements, so they fail on any digit at all.
+for d in (3, 9):
+    check(marked(d, BLANK).verdict == BLANK,
+          f"an empty box where a {d} should be is a missing answer, not a low bar")
+    check(marked(d, WRONG_DIGIT, read=1).verdict == WRONG_DIGIT,
+          f"writing something else where a {d} should be is a miss on any digit")
+
+# The wording: a reversal has to say so, in the words he needs to recognise.
+say = marked(3, BACKWARDS).why
+check("back to front" in say, "a reversal is told to him as 'back to front'", say)
+check(say.startswith("Your 3 is back to front"),
+      "…and leads with it, rather than burying it after the advice", say)
+check("back to front" not in marked(3, WRONG_DIGIT, read=9).why,
+      "a plain wrong digit is NOT described as a reversal",
+      marked(3, WRONG_DIGIT, read=9).why)
+
+# The policy runs after the judges, so it never changes what they found.
+v = marked(9, BACKWARDS)
+check(v.to_json()["shape"]["facing"] == MIRRORED and v.to_json()["verdict"] == PASS,
+      "an excused finding shows up in the audit as found-but-excused",
+      f"{v.to_json()['shape']['facing']} / {v.to_json()['verdict']}")
 
 
 # ── holding the answer back ──────────────────────────────────────────────────

@@ -99,9 +99,11 @@ def _install_recorder(page, captured: list[dict[str, Any]]) -> None:
                 "has_auth_header": "authorization" in headers,
                 "auth_scheme": (headers.get("authorization", "").split(" ")[0] or None),
                 # Amazon mints anti-CSRF tokens per page; if the mutations carry one,
-                # an adapter has to fetch a page to get it before it can act.
-                "csrf_headers": sorted(k for k in headers
-                                       if "csrf" in k or "anti-csrf" in k or k == "x-amz-csrf"),
+                # an adapter has to fetch a page to get it before it can act. The value
+                # (not just the header name) is what tells us whether it's a fresh mint
+                # or just an echo of a cookie httpx could read and replay unaided.
+                "csrf_headers": {k: headers[k] for k in headers
+                                 if "csrf" in k or "anti-csrf" in k or k == "x-amz-csrf"},
             }
             if req.method != "GET":
                 entry["post_data"] = (req.post_data or "")[:4000]
@@ -167,16 +169,25 @@ async def _run(args: argparse.Namespace) -> int:
                 await page.goto(base, wait_until="networkidle", timeout=args.timeout * 1000)
                 await page.wait_for_timeout(3000)
                 ok = _signed_in(page.url)
-                age = ""
-                try:
-                    import datetime
-                    ts = datetime.datetime.fromtimestamp(state_file.stat().st_mtime)
-                    age = f" (captured {ts:%d %b %H:%M})"
-                except Exception:
-                    pass
-                print(f"session{age}: {'ALIVE — still signed in' if ok else 'DEAD — bounced to sign-in'}")
+                import datetime
+                captured_ts = datetime.datetime.fromtimestamp(state_file.stat().st_mtime)
+                now = datetime.datetime.now()
+                age_days = (now - captured_ts).total_seconds() / 86400
+                print(f"session (captured {captured_ts:%d %b %H:%M}): "
+                      f"{'ALIVE — still signed in' if ok else 'DEAD — bounced to sign-in'}")
                 print(f"landed on: {page.url}")
                 print(f"api calls seen: {len(captured)}")
+                # append, never overwrite — gate 1 ("survives days later?") is only
+                # answerable from a history of checks, not the most recent one
+                log_file = recon_file.with_name(recon_file.stem + "_check_log.jsonl")
+                with log_file.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps({
+                        "checked_at": now.isoformat(timespec="seconds"),
+                        "session_captured_at": captured_ts.isoformat(timespec="seconds"),
+                        "session_age_days": round(age_days, 2),
+                        "alive": ok,
+                        "landed_on": page.url,
+                    }) + "\n")
                 if ok:
                     # a live check is free recon: keep what it saw
                     _dump(recon_file.with_name(recon_file.stem + "_check.json"), captured, base)
@@ -255,6 +266,16 @@ def _dump(path: Path, captured: list[dict[str, Any]], base: str) -> None:
 
 
 def main() -> int:
+    # Windows consoles (and any non-interactive/redirected run, e.g. a scheduled --check)
+    # default stdout to the system codepage, not UTF-8 — the em dashes and arrows above
+    # then crash the print, not the recon. A run that already saved its result shouldn't
+    # exit non-zero just because it tried to report that fact.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+
     ap = argparse.ArgumentParser(
         description="Amazon Kids Parent Dashboard — session capture + endpoint recon")
     ap.add_argument("--base", default=BASE, help=f"dashboard base URL (default {BASE})")

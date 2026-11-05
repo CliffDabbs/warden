@@ -1,14 +1,14 @@
-"""Plain-English → CompiledRule compiler (MODULE B).
+"""The model client, plus a small deterministic sentence parser.
 
-Two paths, one public surface:
+Two jobs, one class (kept as `ctx.compiler` because everything already calls it that):
 
-  * ``compile(text)``          — async. Uses the Anthropic LLM when an API key is
-                                 configured; on ANY error it degrades to the
-                                 deterministic parser. Works fine with no key.
-  * ``compile_fallback(text)`` — sync, deterministic, no network. This is the
-                                 critical path: it must correctly compile the
-                                 three seed rules (and close variants) into the
-                                 exact AST shapes in ``schema.py``.
+  * ``complete_json(system, user)`` — the one way Warden talks to a model (API key or
+                                 the Claude Code CLI), journalled verbatim. The rules
+                                 engine's planner / judge / resolver, the sentence
+                                 splitter and the reminders page all use it.
+  * ``compile_fallback(text)`` — sync, deterministic, no network. Reads a plain
+                                 "at 8pm block YouTube for the kids" so the splitter
+                                 and first-boot seeding work with no model at all.
 
 The fallback resolves free text against the controlled :class:`Vocabulary`
 (groups / services / subjects / signals) built from ``config/warden.yaml``. It
@@ -67,7 +67,7 @@ def _word(pat: str) -> str:
     return r"(?<!\w)" + re.escape(pat) + r"(?!\w)"
 
 
-CLI_TIMEOUT = 45          # seconds to wait for a `claude -p` compile
+CLI_TIMEOUT = 45          # seconds to wait for a `claude -p` reply
 # Output budget for a JSON completion. Generous because a reasoning model (the evaluator
 # runs on WARDEN_EVAL_MODEL, typically a thinking one) spends this on thinking before it
 # writes a single character of the answer — at the old 1500 the whole budget could go to
@@ -104,44 +104,15 @@ class RuleCompiler:
             log.exception("could not journal the %s LLM call", purpose)
 
     # ── public API ───────────────────────────────────────────────────────────
-    async def compile(self, text: str) -> CompiledRule:
-        """Compile via the chosen backend; degrade to the parser on ANY error.
-
-        Backend order (see Settings.llm_backend): api (key) → cli (claude -p) → parser.
-        """
-        backend = self._backend()
-        rule: Optional[CompiledRule] = None
-        why = ""
-        if backend == "api":
-            try: rule = await self._compile_llm(text)
-            except Exception as e: why = f"{type(e).__name__}: {e}"
-        elif backend == "cli":
-            try: rule = await self._compile_cli(text)
-            except Exception as e: why = f"{type(e).__name__}: {e}"
-        if rule is None:
-            rule = self.compile_fallback(text)                 # sets .dynamic itself
-            if why:
-                # The parser understands one clause and a clock. When it stands in for a
-                # failed model call the result can be a fraction of what was asked for —
-                # a three-part rule that compiled down to a single service — and the rule
-                # then looks perfectly healthy in the UI. Say what happened, on the rule.
-                log.warning("LLM compile failed (%s); used the fallback parser for %r",
-                            why, text[:80])
-                rule.warnings.insert(0, f"the model could not compile this ({why[:160]}) "
-                                        "— the built-in parser did instead, so check the "
-                                        "actions match what you asked for")
-                rule.confidence = min(rule.confidence, 0.5)
-        else:
-            rule.dynamic = rule.dynamic or self._is_dynamic(text)
-        return rule
-
     def has_llm(self) -> bool:
-        """True if a real LLM backend is available (needed for dynamic rules)."""
+        """True if a real LLM backend is available (needed for any written part)."""
         return self._backend() != "none"
 
     def _is_dynamic(self, text: str) -> bool:
-        """A rule is 'dynamic' (evaluated live by the LLM) if it depends on source data
-        — a person's activity, minutes, scores, completion, forms, etc."""
+        """Does this sentence depend on live data (someone's progress, a form …)?
+
+        The parser only reads clocks and switches, so such a sentence is handed back
+        whole for a person (or the model) to split rather than half-parsed."""
         t = self._normalize(text)
         if any(self._mentions_subject(t, s.id) for s in self.vocab.subjects):
             return True
@@ -160,9 +131,9 @@ class RuleCompiler:
         clean retry happens here rather than letting a formatting slip surface as a
         server error.
 
-        `model` overrides the configured one — the evaluator uses it so its harder
-        reasoning can run on a stronger model than the compiler needs. `purpose` is what
-        the exchange is filed under in the activity feed (rule_eval:<id>, reminders, …).
+        `model` overrides the configured one — the judge uses it so its harder
+        reasoning can run on a stronger model than the rest need. `purpose` is what
+        the exchange is filed under in the activity feed (judge:<id>, reminders, …).
 
         Both attempts are journalled, so a retry shows up AS a retry rather than hiding
         behind whichever answer finally parsed.
@@ -248,7 +219,7 @@ class RuleCompiler:
                                 text, started, usage, failure)
 
     def backend_name(self) -> str:
-        """Which compile path is active — surfaced in the UI/About."""
+        """Which model path is active — surfaced in the UI/About."""
         b = self._backend()
         return {"api": "anthropic-api", "cli": "claude-cli", "none": "builtin-parser"}[b]
 
@@ -540,128 +511,6 @@ class RuleCompiler:
                     else f"disable all devices for {a.group}")
         return "run action"
 
-    def _rule_from_reply(self, payload: str, text: str) -> CompiledRule:
-        """Turn the model's reply into ONE validated rule.
-
-        An instruction with several moments in it ("at 8pm block …, at 9.15pm unblock …,
-        block again at 11.45pm") is a single household intention, and the model answers
-        it the honest way: one object per moment, in an array. CompiledRule holds one
-        trigger, so that used to surface as `JSONDecodeError: Extra data` and the whole
-        compile fell back to the keyword parser — which caught one clause of three and
-        produced a rule that quietly did almost nothing while looking fine on the card.
-
-        A multi-part answer isn't a failure, it's the model saying this rule is not one
-        cron. Keep it whole and hand it to the live evaluator, which re-reads the text at
-        every wake-up and picks its own next one — the same path a rule like "unblock at
-        08:30 and block again at 15:30" already takes.
-        """
-        data = json.loads(self._extract_json(payload))
-        if isinstance(data, list):
-            if len(data) == 1:
-                data = data[0]
-            elif data:
-                parts = [str(d.get("summary") or "").strip() for d in data
-                         if isinstance(d, dict) and d.get("summary")]
-                return CompiledRule(
-                    trigger=ManualTrigger(
-                        describe="evaluated live, at each moment this rule names"),
-                    actions=[], dynamic=True, confidence=0.8,
-                    summary=" · ".join(parts) or " ".join(text.split())[:140],
-                    warnings=[f"this covers {len(data)} separate moments, so it is "
-                              "evaluated live rather than fired from one schedule"])
-            else:
-                raise ValueError("the model returned an empty list of rules")
-
-        rule = CompiledRule.model_validate(data)
-        # sanity-check any cron the model produced; a bad cron falls back
-        if isinstance(rule.trigger, ScheduleTrigger) and not croniter.is_valid(rule.trigger.cron):
-            raise ValueError(f"LLM produced invalid cron: {rule.trigger.cron!r}")
-        return rule
-
-    # ── LLM path ─────────────────────────────────────────────────────────────
-    async def _compile_llm(self, text: str) -> CompiledRule:
-        from anthropic import AsyncAnthropic
-
-        if self._client is None:
-            self._client = AsyncAnthropic(api_key=self.settings.anthropic_api_key)
-
-        system = self._system_prompt()
-        started = time.perf_counter()
-        payload, usage, failure = "", None, ""
-        try:
-            resp = await self._client.messages.create(
-                model=self.settings.llm_model,          # default: claude-haiku-4-5-20251001
-                max_tokens=1024,
-                system=system,
-                messages=[{"role": "user", "content": text}],
-            )
-            payload = "".join(
-                b.text for b in resp.content if getattr(b, "type", None) == "text"
-            )
-            usage = {"input_tokens": getattr(resp.usage, "input_tokens", None),
-                     "output_tokens": getattr(resp.usage, "output_tokens", None)}
-            return self._rule_from_reply(payload, text)
-        except Exception as e:
-            failure = f"{type(e).__name__}: {e}"
-            raise
-        finally:
-            # compile() swallows every failure and quietly uses the parser instead, so
-            # without this line a rule that the model got wrong leaves no trace at all.
-            await self._journal("rule_compile", "anthropic-api", self.settings.llm_model,
-                                system, text, payload, started, usage, failure)
-
-    # ── CLI path (Claude Code, no API key) ───────────────────────────────────
-    async def _compile_cli(self, text: str) -> CompiledRule:
-        """Compile by shelling out to `claude -p` — uses the CLI's own login.
-
-        The prompt is piped on stdin (avoids arg-length/quoting issues). We ask for
-        JSON, take the envelope's `result`, and validate it exactly like the SDK path.
-        """
-        prompt = (
-            self._system_prompt()
-            + "\n\nINSTRUCTION (compile this one rule):\n"
-            + text.strip()
-            + "\n\nOutput ONLY the JSON object."
-        )
-        args = [self.settings.claude_cli, "-p", "--output-format", "json"]
-        model = self._cli_model()
-        if model:
-            args += ["--model", model]
-
-        started = time.perf_counter()
-        result_text, failure = "", ""
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *args,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            try:
-                out, err = await asyncio.wait_for(
-                    proc.communicate(prompt.encode("utf-8")), timeout=CLI_TIMEOUT
-                )
-            except asyncio.TimeoutError:
-                proc.kill()
-                raise ValueError("claude CLI timed out")
-            if proc.returncode != 0:
-                raise ValueError(f"claude CLI exit {proc.returncode}: {err.decode('utf-8', 'ignore')[:200]}")
-
-            raw = out.decode("utf-8")
-            result_text = raw                    # journal the raw envelope if it won't parse
-            envelope = json.loads(raw)
-            result_text = envelope.get("result") if isinstance(envelope, dict) else None
-            if not result_text:
-                result_text = raw
-                raise ValueError("claude CLI returned no result")
-            return self._rule_from_reply(result_text, text)
-        except Exception as e:
-            failure = f"{type(e).__name__}: {e}"
-            raise
-        finally:
-            await self._journal("rule_compile", "claude-cli", model or "cli default",
-                                "", prompt, result_text or "", started, None, failure)
-
     def _cli_model(self, model: Optional[str] = None) -> Optional[str]:
         """Map a model id to a CLI alias (cheap by default)."""
         m = (model or self.settings.llm_model or "").lower()
@@ -692,84 +541,3 @@ class RuleCompiler:
         i = min(starts)
         j = s.rfind("]") if s[i] == "[" else s.rfind("}")
         return s[i:j + 1] if j > i else s[i:]
-
-    def _system_prompt(self) -> str:
-        return (
-            'You are the rule compiler for "Warden", a parental-control hub. Convert ONE '
-            "plain-English instruction into a single JSON object describing a compiled rule. "
-            "Respond with JSON ONLY — no prose, no markdown fences.\n\n"
-            "VOCABULARY (use these exact ids):\n"
-            f"{self.vocab.prompt_reference()}\n\n"
-            "OUTPUT SHAPE (CompiledRule):\n"
-            "{\n"
-            '  "trigger": one of\n'
-            '     {"kind":"schedule","cron":"<min hour dom mon dow>","describe":"..."}\n'
-            '     {"kind":"signal","signal":"<signal key>","edge":"becomes_true|becomes_false|changes|on_value",'
-            '"comparator":"is_true|is_false|==|!=|>|>=|<|<=","value":<bool|number|string|null>,"describe":"..."}\n'
-            '     {"kind":"manual","describe":"..."},\n'
-            '  "conditions": [],   // ALWAYS empty — see DYNAMIC below\n'
-            '  "actions": [ one or more of\n'
-            '     {"kind":"set_service","group":"<group>","service":"<service id>","state":"allowed|blocked"}\n'
-            '     {"kind":"set_group","group":"<group>","state":"allowed|blocked"}\n'
-            '     {"kind":"set_client","client":"<name>","state":"allowed|blocked"}\n'
-            '     {"kind":"set_protection","enabled":<bool>}\n'
-            '     {"kind":"add_rule","rule":"<adguard filter>"}\n'
-            '     {"kind":"remove_rule","rule":"<adguard filter>"}\n'
-            '     {"kind":"set_host_service","service":"<host service id>","running":<bool>} ],\n'
-            '  "summary": "<one-line human echo>",\n'
-            '  "confidence": <0..1>,\n'
-            '  "warnings": [],\n'
-            '  "dynamic": <bool>\n'
-            "}\n\n"
-            "ONE OBJECT, AND WHEN TO GO DYNAMIC:\n"
-            "- Return exactly ONE object. Never an array, never one object per moment.\n"
-            "- A rule holds ONE trigger and no conditions. If the instruction names more "
-            "than one moment (\"at 8pm block …, at 9.15pm unblock …, block again at "
-            "11.45pm\"), or depends on live data (someone's progress, a school day, a "
-            "form), or needs a condition of any kind, then it is a DYNAMIC rule: set "
-            '"dynamic": true, use {"kind":"manual"} as the trigger, leave "actions" and '
-            '"conditions" empty, and write the summary as a human echo of the whole '
-            "instruction. A live evaluator re-reads the rule text at each wake-up, "
-            "decides what to do, and schedules its own next check — so nothing is lost "
-            "by leaving the steps to it, and splitting the instruction into several "
-            "rules would lose the fact that they belong together.\n"
-            "- Only a plain one-moment, one-set-of-actions instruction is NOT dynamic.\n\n"
-            "RULES:\n"
-            '- "block"/"disable"/"turn off" => state "blocked"; "allow"/"enable"/"turn on" => "allowed".\n'
-            '- A named service ("block youtube") => set_service; "all <group> devices" / '
-            '"disable all the kids\' devices" => set_group.\n'
-            "- Cron is: minute hour day-of-month month day-of-week (dow 0=Sun..6=Sat). "
-            '"every day" => "*", weekdays => "1-5", weekends => "0,6". 8pm => hour 20. '
-            "Emit a valid 5-field cron.\n"
-            '- "when <subject> has completed/finished their atom learning" => a signal trigger '
-            "on the atom.<subject>.daily_complete signal, edge becomes_true, comparator is_true.\n"
-            "- Only reference groups/services/signals that exist in the VOCABULARY.\n"
-            '- set_host_service stops or starts a REAL service for the whole house (it is '
-            "not per-group). Use it only when the instruction plainly means the service "
-            'itself — "stop the Plex server", or an "everything off" that names it. A '
-            "rule about what the kids can watch is a set_service, not this.\n"
-            "Return JSON only."
-        )
-
-
-# ── self-check: compile the three seed rules and print their ASTs ────────────
-if __name__ == "__main__":
-    from pathlib import Path
-
-    from ..config import Settings as _Settings, load_config
-    from .vocab import build_vocabulary
-
-    cfg_path = Path(__file__).resolve().parents[2] / "config" / "warden.yaml"
-    config = load_config(cfg_path)
-    compiler = RuleCompiler(_Settings.from_env(), build_vocabulary(config))
-
-    seeds = [
-        "At 8pm every day, disable all kids devices",
-        "At 8pm every day, block YouTube for the kids",
-        "When Luke has completed his Atom Learning, allow YouTube for the kids",
-    ]
-    for rule_text in seeds:
-        compiled = compiler.compile_fallback(rule_text)
-        print("=" * 68)
-        print("RULE:", rule_text)
-        print(compiled.model_dump_json(indent=2))

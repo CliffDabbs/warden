@@ -7,3 +7,4 @@ warden.db-wal
 warden.db-shm
 data/
 *.log
+.env.bak*

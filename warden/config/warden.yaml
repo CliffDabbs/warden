@@ -44,16 +44,35 @@ clients:
   # Luke's tablet — add its DHCP-reserved IP here when provisioned, then it joins
   # the kids group automatically and Luke's Atom signal will gate it.
   # - { name: "Luke iPad",    group: kids, ids: ["10.7.11.33"], subject: luke }
-  # ids are display-only (AdGuard clients are matched by NAME); kept accurate anyway
-  - { name: "Living Room TV", group: tv,   ids: ["10.7.11.155"] }
-  - { name: "Shield",         group: tv,   ids: ["10.7.11.30"] }
+  # ids are display-only (AdGuard clients are matched by NAME, and the device watch
+  # keeps AdGuard's addresses current); kept accurate anyway. The Samsung TV moved
+  # from .155 to .151 on 2026-10-22 — onto the address AdGuard had for Luke's laptop.
+  - { name: "Living Room TV", group: tv,   ids: ["10.7.11.151"] }
+
+# AdGuard clients Warden never writes, whatever their tags say. The Shield carries
+# device_tv like the TV does, but the household wants it always allowed (2026-11-04) —
+# it used to be a "forever" device unblock, which hid the fact and made the TV switches
+# read "mixed" all day. Listed here it's plainly left alone, and Reset can't touch it.
+unmanaged: ["Shield"]
+
+# Following devices when DHCP moves their addresses (warden/devicewatch.py). With
+# leases_host set, Warden reads pfSense's DHCP leases and ARP table over SSH every
+# poll_seconds, knows each managed device by its MAC, and rewrites its address in
+# AdGuard when it moves — no static IPs needed. Until the login below exists it can
+# only warn: a device gone quiet, or an address that now looks like a different kind
+# of device. The Devices tab says which.
+network:
+  leases_host: pfsense
+  poll_seconds: 300
+  silent_hours: 48
 
 # Each service becomes a toggle in the UI, per listed group. 'id' must be a valid
-# AdGuard blocked-service id (there are 136 available; see /control/blocked_services/all).
+# AdGuard blocked-service id (139 in v0.107.79 — the list grows with AdGuard; see
+# /control/blocked_services/all).
 services:
-  - { id: youtube,     name: YouTube,  icon: youtube, groups: [kids, tv] }
-  - { id: netflix,     name: Netflix,  icon: film,    groups: [kids, tv] }
-  - { id: disneyplus,  name: Disney+,  icon: film,    groups: [kids, tv] }
+  - { id: youtube,     name: YouTube,  icon: youtube, groups: [kids, tv], category: streaming }
+  - { id: netflix,     name: Netflix,  icon: film,    groups: [kids, tv], category: streaming }
+  - { id: disneyplus,  name: Disney+,  icon: film,    groups: [kids, tv], category: streaming }
   # Plex — PARTIAL by DNS alone. AdGuard's rules cover plex.bz, plex.direct, plex.tv and
   # plexapp.com, which stops sign-in, server discovery via plex.tv, remote streaming and
   # metadata. It does NOT stop local playback from the LAN server (10.7.11.21): clients
@@ -62,13 +81,13 @@ services:
   # 10.7.11.1) strips private addresses from public answers — so blocking it changes
   # nothing locally. To actually stop local playback, block kids' devices -> 10.7.11.21
   # tcp/32400 (and udp/32410-32414 for discovery) on pfsense. See USER-GUIDE.md.
-  - { id: plex,        name: Plex,     icon: film,    groups: [kids, tv] }
+  - { id: plex,        name: Plex,     icon: film,    groups: [kids, tv], category: streaming }
   # Xbox Cloud Gaming (xCloud) streamed to the TV — no console involved. AdGuard's
   # xboxlive rules are ||xboxlive.com^ + gamepass/xboxservices, and the stream endpoints
   # (xgpuweb/xhome.gssv-play-prod.xboxlive.com) are subdomains of xboxlive.com, so this
   # does stop play. Note www.xbox.com is NOT in AdGuard's list: the launcher page still
   # loads, it just can't start a game. See USER-GUIDE.md if you want the page gone too.
-  - { id: xboxlive,    name: Xbox,     icon: gamepad, groups: [kids, tv] }
+  - { id: xboxlive,    name: Xbox,     icon: gamepad, groups: [kids, tv], category: gaming }
   # TikTok / Roblox / Discord are deliberately NOT listed here. They stay blocked in
   # AdGuard permanently and are outside what the Atom rules reward or withhold — listing
   # them would put them in the kids group, and a group-wide unblock would hand them back
@@ -85,6 +104,107 @@ subjects:
       - { label: "Swordfish Class", effective_from: "2026-09-02" }
   - id: asta
     name: Asta Dabbs
+
+# The day's work, besides Atom. Nothing comes on until all three are done — the rule
+# (seed-3, in the Rules tab) reads the two signals these publish:
+#   practice.luke.numbers_done_today      five numbers right on the Numbers page
+#   handwriting.luke.up_to_date           his handwriting page — every other day
+# (Until 2026-10-17 ten numbers bought an hour of YouTube on his laptop by themselves,
+# Atom or no Atom. They are a gate now, not a purchase.)
+practice:
+  daily_target: 5               # numbers right (corrections included) for the day
+  # His "Check now" button on the Numbers tab: Warden re-reads these sources (and looks
+  # in the scanner folder), then wakes the rules that are watching his work right now —
+  # so he isn't waiting for the next hourly look after finishing an Atom island. Only
+  # rules already watching his facts are woken (seed-3 stops at 7pm), and they decide
+  # exactly as they would at their next look. One press per cooldown; a press inside it
+  # gets the last answer back.
+  check_refresh: [atom]
+  check_cooldown_seconds: 120
+
+# The handwriting page. Luke copies out the day's passage by hand with TODAY'S DATE AT
+# THE TOP and scans it; the scanner saves it into `inbox`, Warden reads it with Claude
+# vision and decides in code whether it counts. For now (writing_decides: false) that
+# is the date alone: today's date (day first, year optional) on the first line or two.
+# The writing is still read and scored — how much of the passage, how legible — and
+# shown on the Numbers and writing tab, for information only: doing it is what counts.
+# No date, or one read as another day, doesn't count: Luke is told why and can rescan,
+# and a parent can press "Count it" on that tab. Only a failed read waits for a parent.
+handwriting:
+  subject: luke
+  # Where the scanner saves. A local folder, or smb://host/share/folder read directly
+  # over SMB with the share account from .env (SCAN_SHARE_USER / SCAN_SHARE_PASS) —
+  # The QNAP's "Scans" share, read as NAS\warden (read-only) — the NAS is in the ADJ
+  # domain, so its own local accounts need the "NAS\" in front or the logon is refused.
+  # Warden never writes to the share. Subfolders are read too (two deep), so a scanner
+  # that files into Scans/Luke or Scans/2026-10 still lands here. Anything already in a
+  # folder the first time Warden watches it is noted and skipped, not read.
+  inbox: "smb://10.7.11.21/Scans"
+  poll_seconds: 30
+  settle_seconds: 20            # a file still growing is half a page
+  # Every other day, agreed with Luke 2026-10-19: a page that counts today covers
+  # tomorrow too (handwriting.luke.up_to_date stays true), and he is due again the day
+  # after. Doing one on a day off just moves the next one along. 1 = every day.
+  every_days: 2
+  # The date decides; the writing is only measured and shown to parents. "We shouldn't
+  # be scoring the passage at this point — the fact it's done is enough for now"
+  # (2026-10-19). true = the writing checks below can stop a page counting again.
+  writing_decides: false
+  # The question under each model-written passage: he answers it on the page, under
+  # his copy, and Warden marks it. For information for now (2026-10-28) — shown to
+  # parents, and to Luke once his page is in. true = a missing or wrong answer stops
+  # the page counting, and he is told to fix it and rescan.
+  question_decides: false
+  min_words: 20                 # free mode: words under the date; illegible ones count
+  date_within_lines: 2          # "at the top" = on one of the first N lines
+  repeat_similarity: 0.85       # free mode: this close to an earlier page = the same page
+  task:
+    # copy = Warden sets a passage for him to copy — Luke asked for this (2026-10-19).
+    # With writing_decides on, the page must BE that passage, which closes the hole the
+    # first free page found: his name written twenty-nine times. free = anything he
+    # likes (with a same-word check, also only when writing_decides is on).
+    kind: copy
+    # One passage per paragraph, in config/ — edit it any time, no restart. Warden moves
+    # to the next after each writing day that counted, and starts over at the end.
+    # With writer: model these are the model's style guide, and its fallback.
+    passages_file: passages.txt
+    passages: []
+    # model = a fresh passage for each writing day, written by the model at that day's
+    # length, with a comprehension question (2026-10-28). It starts at start_words on
+    # start_day and grows by grow_words for every writing day that counts after that —
+    # small steps, and no ceiling: "let's not artificially cap it". Missed days don't
+    # grow it. Each one is written once and kept, so it never changes under him; the
+    # Numbers tab shows a parent the current one, its length and its answer.
+    # file = the list above, in turn, as before.
+    writer: model
+    start_day: 2026-10-29         # the list until then: today's (28th) is already set
+    start_words: 40
+    grow_words: 1
+    question: true
+    copy_share: 0.8             # writing_decides on: at least 80% of the passage's words…
+    copy_match: 0.5             # …and at least half of it recognisably there, in order
+
+# The Attempts tab: who tried to reach which service. Warden reads AdGuard's query log
+# every few seconds and keeps its own hourly tally, because AdGuard's log could not
+# answer it — a ~1000-row memory buffer (about a minute of traffic here), thrown away
+# whenever its disk write failed, with half the house named after a 10.7.11.0/26
+# catch-all. Read-only against AdGuard; parents only on the page.
+querylog:
+  enabled: true
+  poll_seconds: 15              # the buffer holds ~2 min at today's rate; stay well inside it
+  keep_days: 30                 # how far back the page can look
+  # AdGuard's own catalogue groups. cdn / hosting / privacy / software / shopping are
+  # left out on purpose: their rules (every *.amazonaws.com, every Cloudflare name)
+  # match nearly every device all day and would bury what matters. Warden's own
+  # `services:` above are always watched, whatever their group.
+  watch_groups: [streaming, gaming, social_network, dating, gambling, ai, messenger]
+  watch_services: []            # extra AdGuard service ids to watch, any group
+  ignore_services: []           # ids never recorded
+  ignore_clients: []            # addresses never recorded
+  # Hostnames (fnmatch) never attributed to a service. querylog.BACKGROUND_HOSTS already
+  # covers the App Store, Edge/Office config, Game Bar's Xbox sign-in and the ad pixels
+  # websites embed — add here anything else that shows up as an "attempt" nobody made.
+  ignore_hosts: []
 
 # Pluggable data sources. Each names an adapter package under warden/adapters/.
 # Adding a source = add an adapter + a block here; the core never changes.
@@ -276,6 +396,16 @@ hosts:
     port: 22
     user_env: QNAP_SSH_USER
     password_env: QNAP_SSH_PASS
+  # Read-only, for the DHCP leases (network.leases_host above). In pfSense: System >
+  # Advanced > Secure Shell on; System > User Manager > a user `warden` with the
+  # privilege "User - System: Shell account access". Then PFSENSE_SSH_USER /
+  # PFSENSE_SSH_PASS in .env. Warden only ever runs leases.COMMAND (cat the lease files,
+  # arp -an).
+  pfsense:
+    address: 10.7.11.2
+    port: 22
+    user_env: PFSENSE_SSH_USER
+    password_env: PFSENSE_SSH_PASS
 
 # Services on those hosts that Warden can start and stop. This is the escape hatch for
 # things DNS filtering cannot reach: a media server on your own LAN answers on its IP
@@ -382,11 +512,47 @@ signals:
     source: practice
     subject: luke
     describe: "Numbers Luke has attempted today, right or wrong"
+  - key: "practice.luke.numbers_done_today"
+    type: bool
+    source: practice
+    subject: luke
+    describe: "Luke has done his numbers for today — written the day's target of numbers correctly (practice.daily_target, five)"
   - key: "practice.luke.reversals_today"
     type: number
     source: practice
     subject: luke
     describe: "Digits Luke wrote back to front today (a mirrored 2, 3, 5 or 7)"
+  # Written by the handwriting watcher (warden/handwriting.py) from the scanner folder.
+  - key: "handwriting.luke.up_to_date"
+    type: bool
+    source: handwriting
+    subject: luke
+    describe: "Luke's handwriting page is up to date — he writes one every other day, so this is true on a day he has done one and on the day after; false on a day he is due and hasn't"
+  - key: "handwriting.luke.page_due_today"
+    type: bool
+    source: handwriting
+    subject: luke
+    describe: "Today is one of Luke's handwriting days — no page has counted yesterday (he does one every other day)"
+  - key: "handwriting.luke.page_done_today"
+    type: bool
+    source: handwriting
+    subject: luke
+    describe: "Luke has done his handwriting page today — a scanned page of his writing with today's date at the top has been accepted"
+  - key: "handwriting.luke.pages_today"
+    type: number
+    source: handwriting
+    subject: luke
+    describe: "Pages Luke has scanned today, whether they counted or not"
+  - key: "handwriting.luke.legibility_today"
+    type: number
+    source: handwriting
+    subject: luke
+    describe: "How legible today's accepted handwriting page was (0-1, null if none). Recorded for parents; not a condition — doing the page is what counts"
+  - key: "handwriting.luke.page_problem"
+    type: string
+    source: handwriting
+    subject: luke
+    describe: "Why Luke's handwriting page hasn't counted today (no page yet, no date, the wrong date, the date not at the top, waiting for a parent — and, only if the writing is being checked, a problem with the writing); empty once it has, or on a day off"
 
 # Rules the system ships with (also editable/creatable in the UI). Each is authored
 # in plain English and compiled to a typed AST on load. These three are the user's

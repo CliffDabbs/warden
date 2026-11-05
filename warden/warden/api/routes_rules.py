@@ -168,7 +168,7 @@ async def run_rule(rid: str, request: Request, body: Optional[RunBody] = None) -
         if dry:
             snap = await ctx.adguard.snapshot()
             world = await ctx.evaluator.build_world(snap)
-            catalog = ctx.evaluator.action_catalog(snap)
+            catalog = await ctx.evaluator.action_catalog(snap)
             dec = await ctx.evaluator.evaluate_rule(rule, world, catalog)
             return {"ok": True, "dry": True, "dynamic": True,
                     "condition_met": dec.condition_met, "detail": dec.reason,

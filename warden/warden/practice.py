@@ -338,6 +338,12 @@ class DigitVerdict:
     claude_note: str = ""              # why it was not asked, or not heeded
     decided_by: str = "shape"          # shape | shape+claude
 
+    # Set when a judge found fault but the marking policy let it through anyway (see
+    # `apply_marking_policy`). The finding itself stays in `facing`/`nearest`/`claude`,
+    # so "his 9s are coming out backwards too" is still answerable from the record even
+    # though he was never marked down for one.
+    excused: str = ""
+
     @property
     def ok(self) -> bool:
         return self.verdict == PASS
@@ -354,7 +360,7 @@ class DigitVerdict:
                 "nearest": [[round(s, 4), d, m] for s, d, m in self.nearest],
             },
             "claude": self.claude, "claude_note": self.claude_note,
-            "decided_by": self.decided_by,
+            "decided_by": self.decided_by, "excused": self.excused,
         }
 
 
@@ -488,13 +494,50 @@ _FORMATION = {
 }
 
 
+def apply_marking_policy(v: DigitVerdict) -> None:
+    """Decide whether a fault the judges found actually counts against him.
+
+    Warden is not a handwriting grader and this is not a neatness test. It exists
+    because Luke turns 2, 3, 5 and 7 round, so **a reversal only counts on those
+    four**. A backwards 9 is a real observation and it is kept in the record, but he
+    is not marked down for it: it is not what he is here to fix, and being pulled up
+    on it would teach him that the page is out to get him.
+
+    The bar on the other six digits is deliberately low for the same reason — if what
+    he drew could plausibly be the digit, it passes. Two things still fail on any
+    digit, because neither is a judgement about handwriting:
+
+    * an **empty box** — that is not an answer, it is a missing one
+    * a **different digit**, confidently read — he heard the number and wrote something
+      else, which is a miss whatever shape it was in
+
+    Anything excused is recorded as excused rather than quietly rewritten, so the
+    audit still shows what was found.
+    """
+    if v.verdict in (PASS, BLANK, WRONG_DIGIT):
+        return
+    if v.expect in TARGET_DIGITS:
+        return                       # reversed or unreadable, on a digit he is drilling
+    was = v.verdict
+    v.excused = ("reversed, but {d} is not one of the digits being practised"
+                 if was == BACKWARDS else
+                 "hard to read, but {d} is not one of the digits being practised "
+                 "and the bar on those is low").format(d=v.expect)
+    v.verdict, v.read, v.mirrored, v.why = PASS, v.expect, False, ""
+
+
 def coach(v: DigitVerdict) -> str:
-    """The sentence Luke reads under a box he did not get right."""
+    """The sentence Luke reads under a box he did not get right.
+
+    A reversal says so in as many words and leads with it. It is the one mistake this
+    page is for, and "back to front" is the phrase he needs to recognise — so it is
+    never softened into "not quite right" or folded in with the other kinds of miss.
+    """
     d = v.expect
     if v.verdict == BACKWARDS:
         return f"Your {d} is back to front — {_FORMATION[d]}."
     if v.verdict == WRONG_DIGIT:
-        return f"That looks like a {v.read}, not a {d} — {_FORMATION[d]}."
+        return f"That should be a {d}, not a {v.read} — {_FORMATION[d]}."
     if v.verdict == BLANK:
         return f"This box is empty — a {d} goes here."
     return f"I couldn't quite read that one — for a {d}, {_FORMATION[d]}."
@@ -650,6 +693,20 @@ def should_hold_back(nudge: bool, tries: int, wrong: int) -> bool:
     return bool(nudge) and tries <= 1 and 0 < wrong <= NUDGE_MAX_WRONG
 
 
+# ── the day's target ─────────────────────────────────────────────────────────
+# Five correct numbers (practice.daily_target; ten until 2026-11-04) is one of the day's pieces of work, next
+# to Atom and the handwriting page. The page publishes a plain bool for it, so the
+# rule reads "has he done his numbers?" and the number itself lives in one place.
+#
+# This used to be a ledger — ten numbers bought an hour of YouTube on his laptop, then
+# it locked again. It was replaced on 2026-10-17 when the numbers became a gate rather
+# than a purchase: nothing comes on until Atom, the numbers and the handwriting page
+# are all done. The signals it published are dropped from the bus at startup.
+SIG_DONE = "practice.{subject}.numbers_done_today"
+_RETIRED_SIGNALS = ("practice.{subject}.streaming_earned",
+                    "practice.{subject}.numbers_to_next_release")
+
+
 @dataclass
 class Task:
     """A number that has been put in front of someone and not yet answered."""
@@ -766,7 +823,11 @@ class PracticeService:
                 for i in askable:
                     verdicts[i].claude_note = why_not
 
+        # Both judges have had their say; now decide what actually counts against him.
+        # This runs AFTER Claude, so a digit it identified as something else is still
+        # caught, and BEFORE the coaching lines, so nothing excused gets one.
         for v in verdicts:
+            apply_marking_policy(v)
             if v.verdict != PASS and not v.why:
                 v.why = coach(v)
 
@@ -805,7 +866,13 @@ class PracticeService:
             # Everything that would give it away stays behind — the digits, the per-box
             # verdicts, the stroke guides, and the number itself, which he has only ever
             # heard as words.
+            # How many, and how many of those are reversals. The KIND of mistake is
+            # the thing he is meant to be learning to spot, and naming it gives away
+            # nothing about which box — "one of them is back to front" still leaves
+            # him the whole job of finding it.
             out.update({"mode": "nudge", "wrong_count": len(wrong),
+                        "reversed_count": sum(1 for v in wrong
+                                              if v.verdict == BACKWARDS),
                         "digits": [], "guides": {}})
             return out
         out.update({"mode": "marked", "number": task.number,
@@ -876,10 +943,23 @@ class PracticeService:
     def day_stats(self, subject: str, day: Optional[str] = None) -> dict[str, Any]:
         return self.ctx.db.practice_day(subject, day or self.today())
 
+    def target(self) -> int:
+        return max(1, int(getattr(self.ctx.config.practice, "daily_target", 10) or 10))
+
     async def publish(self, subject: str) -> dict[str, Any]:
-        """Put today's tally on the signal bus, where the rules can see it."""
-        stats = self.day_stats(subject)
+        """Put today's tally on the bus, for the rules to read.
+
+        A rule watching `numbers_done_today` is woken by the bus itself the moment it
+        flips — that is the only way data wakes a rule (rules/v2/engine.py).
+        """
         from .models import Signal, SignalType
+        stats = self.day_stats(subject)
+        target = self.target()
+        stats["target"] = target
+        stats["done"] = stats["right"] >= target
+        await self._emit(SIG_DONE, subject, stats["done"], SignalType.bool,
+                         meta={"day": stats["day"], "right": stats["right"],
+                               "target": target})
         for tmpl, val in ((SIG_CORRECT, stats["right"]),
                           (SIG_FIRST_TIME, stats["first_time"]),
                           (SIG_ATTEMPTS, stats["tried"]),
@@ -892,15 +972,26 @@ class PracticeService:
             await self.ctx.emit_signal_update(key)
         return stats
 
+    async def _emit(self, tmpl: str, subject: str, value: Any, stype,
+                    meta: Optional[dict] = None) -> None:
+        from .models import Signal
+        key = tmpl.format(subject=subject)
+        await self.ctx.bus.emit(Signal(key=key, value=value, type=stype,
+                                       source="practice", subject=subject,
+                                       meta=meta or {}))
+        await self.ctx.emit_signal_update(key)
+
     # ── midnight ─────────────────────────────────────────────────────────────
     async def start(self) -> None:
         """Republish the tallies at local midnight so they read 0 on the new day.
 
         Without this the bus keeps yesterday's count until the first number of the
-        morning, and a rule asking "has he done ten today?" would answer yes at 06:00
+        morning, and a rule asking "has he done his numbers today?" would answer yes at 06:00
         on the strength of yesterday's work.
         """
         for s in self._subjects():
+            for tmpl in _RETIRED_SIGNALS:
+                self.ctx.bus.forget(tmpl.format(subject=s))
             await self.publish(s)
         self._midnight = asyncio.create_task(self._roll())
 

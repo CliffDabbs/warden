@@ -941,7 +941,10 @@ class Adapter(SourceAdapter):
             {"name": r.get("name"), "type": r.get("type"),
              "started": bool(r.get("started")), "due": r.get("dueDate"),
              "set_by": (r.get("setBy") or {}).get("name")}
-            for r in resources if (r.get("setBy") or {}).get("roles", {}).get("prnt")
+            # _is_parent_set, not a .get chain of its own: Atom sends `"roles": null` on
+            # some resources, and `.get("roles", {})` only defaults a MISSING key — from
+            # 2026-10-12 every live run died here and Atom's data froze for a week.
+            for r in resources if _is_parent_set(r)
         ]
 
         # Week-to-date, Monday-anchored. Rules commonly set a weekly island target with a

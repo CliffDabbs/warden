@@ -23,7 +23,6 @@ from .config import Settings, load_config
 from .context import AppContext
 from .db import DB
 from .models import utcnow
-from .rules.schema import Rule
 from .rules.vocab import build_vocabulary
 from .signals.bus import SignalBus
 
@@ -36,22 +35,19 @@ CONFIG_PATH = REPO / "config" / "warden.yaml"
 
 
 async def _seed_rules(ctx: AppContext) -> None:
-    """On first boot, compile the plain-English rules listed in warden.yaml."""
-    if ctx.db.list_rules():
+    """On first boot, turn the plain-English rules listed in warden.yaml into rules.
+
+    Parsed offline (no model call) so first boot is fast and works without a key. A
+    seed the parser can't read arrives switched off with its sentence in the rule box,
+    for a person to split in the builder.
+    """
+    if ctx.db.list_automations():
         return
     for i, text in enumerate(ctx.config.rules):
-        rid = f"seed-{i+1}"
-        rule = Rule(id=rid, text=text, source="seed", created_at=utcnow().isoformat())
-        try:
-            # curated seeds parse deterministically — keep first boot fast + offline
-            # (no LLM/CLI call); only reach for the backend if the parser can't cope.
-            try:
-                rule.compiled = ctx.compiler.compile_fallback(text)
-            except ValueError:
-                rule.compiled = await ctx.compiler.compile(text)
-        except Exception as e:  # keep the rule; surface the error in the UI
-            rule.compile_error = str(e)
-        ctx.db.upsert_rule(rule)
+        auto = ctx.engine.describer._fallback(f"seed-{i+1}", text, "seeded from warden.yaml")
+        auto.source = "seed"
+        auto.enabled = auto.trigger.mode == "picked" and bool(auto.trigger.picked)
+        ctx.db.upsert_automation(auto)
     log.info("seeded %d rules", len(ctx.config.rules))
 
 
@@ -66,48 +62,71 @@ def build_app() -> FastAPI:
     # heavy services — imported here so a failure in one is easy to localise
     from .adguard.service import build_adguard
     from .rules.compiler import RuleCompiler
-    from .rules.engine import RuleEngine
-    from .rules.evaluator import RuleEvaluator
+    from .rules.dispatch import Dispatcher
+    from .rules.v2.engine import RuleEngine
     from .adapters.registry import SourceRegistry
     from .documents import DocumentReader
     from .hosts import HostControl
-    from .overrides import OverrideKeeper
+    from .overrides import DeviceUnblocks
+    from .devicewatch import DeviceWatch
     from .reminders import ReminderBuilder
     from .practice import PracticeService
+    from .handwriting import HandwritingService
+    from .checknow import CheckNow
+    from .querylog import QueryLogCollector
 
     ctx.adguard = build_adguard(settings, config)
     # devices under a live override are exempt from group writes; the service asks
     # the DB on every write so an override taken seconds ago is already in force.
-    ctx.adguard.active_overrides = lambda: db.active_override_names(utcnow().isoformat())
-    ctx.overrides = OverrideKeeper(ctx)
+    ctx.adguard.exemptions = lambda: db.live_unblocks(utcnow().isoformat())
+    ctx.unblocks = DeviceUnblocks(ctx)
     ctx.hosts = HostControl(ctx)
     ctx.compiler = RuleCompiler(settings, build_vocabulary(config))
     # Every prompt Warden sends and every reply it gets is recorded and shown in the
     # Activity feed; without this line the compiler makes the calls but nothing keeps
     # them, and "why did it decide that?" has no answer after the fact.
     ctx.compiler.journal = ctx.record_llm
-    ctx.evaluator = RuleEvaluator(ctx)
+    ctx.dispatch = Dispatcher(ctx)
+    # The one rules engine: trigger → rule → outcome (docs/rules-rework-PLAN.md).
     ctx.engine = RuleEngine(ctx)
     ctx.reader = DocumentReader(ctx)
     ctx.reminders = ReminderBuilder(ctx)
     ctx.practice = PracticeService(ctx)
+    # Watches the scanner's folder for Luke's handwriting page (warden/handwriting.py).
+    ctx.handwriting = HandwritingService(ctx)
+    # Luke's "check now" button: his sources re-read, then the rules waiting on him.
+    ctx.checknow = CheckNow(ctx)
+    # Reads AdGuard's query log on its own clock and keeps Warden's own tally of who
+    # tried what (warden/querylog.py) — AdGuard's log is too short-lived to answer it.
+    ctx.querylog = QueryLogCollector(ctx)
     ctx.registry = SourceRegistry(ctx)
+    # Follows managed devices by MAC as their addresses move, and lists the ones
+    # nobody has sorted yet (warden/devicewatch.py).
+    ctx.devicewatch = DeviceWatch(ctx)
     ctx.auth = Auth(settings)
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
         await ctx.adguard.connect()
         await _seed_rules(ctx)
+        await ctx.dispatch.start()
         await ctx.engine.start()
         await ctx.registry.start()
-        await ctx.overrides.start()
+        await ctx.unblocks.start()
+        await ctx.devicewatch.start()
         await ctx.practice.start()
+        await ctx.handwriting.start()
+        await ctx.querylog.start()
         log.info("Warden ready — AdGuard mode=%s", ctx.adguard.mode)
         yield
+        await ctx.querylog.stop()          # first: its last flush needs the DB, not AdGuard
+        await ctx.handwriting.stop()
         await ctx.practice.stop()
-        await ctx.overrides.stop()
+        await ctx.devicewatch.stop()
+        await ctx.unblocks.stop()
         await ctx.registry.stop()
         await ctx.engine.stop()
+        await ctx.dispatch.stop()
         await ctx.adguard.close()
 
     app = FastAPI(title="Warden", version="0.1.0", lifespan=lifespan)
@@ -119,16 +138,19 @@ def build_app() -> FastAPI:
 
     # routers
     from .api import (
-        routes_state, routes_rules, routes_sources, routes_actions, routes_devices,
-        routes_reminders, routes_practice, ws,
+        routes_state, routes_automations, routes_sources, routes_actions,
+        routes_devices, routes_reminders, routes_practice, routes_attempts,
+        routes_handwriting, ws,
     )
     app.include_router(routes_state.router, prefix="/api")
-    app.include_router(routes_rules.router, prefix="/api")
+    app.include_router(routes_automations.router, prefix="/api")
     app.include_router(routes_sources.router, prefix="/api")
     app.include_router(routes_actions.router, prefix="/api")
     app.include_router(routes_devices.router, prefix="/api")
     app.include_router(routes_reminders.router, prefix="/api")
     app.include_router(routes_practice.router, prefix="/api")
+    app.include_router(routes_attempts.router, prefix="/api")
+    app.include_router(routes_handwriting.router, prefix="/api")
     app.include_router(ws.router)   # /ws (no prefix)
 
     # static SPA

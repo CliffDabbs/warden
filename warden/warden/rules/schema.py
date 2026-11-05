@@ -11,6 +11,7 @@ Actions (all reversible, all expressed against the config vocabulary)
   set_service    : allow/block one service for a group        -> "enable youtube"
   set_group      : allow/block ALL managed services for group -> "disable all kids devices"
   set_client     : allow/block ALL managed services for one client
+  set_client_service : allow/block ONE service on ONE client
   set_protection : AdGuard protection on/off (whole network)
   add_rule       : add an AdGuard custom filtering rule
   remove_rule    : remove an AdGuard custom filtering rule
@@ -100,6 +101,20 @@ class SetClientAction(BaseModel):
     state: ServiceState
 
 
+class SetClientServiceAction(BaseModel):
+    """One service, on one device — the narrowest thing Warden can switch.
+
+    `set_service` is per GROUP and `set_client` is per DEVICE but all-or-nothing, so
+    neither can say "YouTube off on Luke's laptop". That is the shape a time budget
+    actually needs: it has to bite on the one child's one habit without taking a
+    sibling's YouTube away, and without stopping a film someone else is watching.
+    """
+    kind: Literal["set_client_service"] = "set_client_service"
+    client: str
+    service: str
+    state: ServiceState
+
+
 class SetProtectionAction(BaseModel):
     kind: Literal["set_protection"] = "set_protection"
     enabled: bool
@@ -128,7 +143,7 @@ class SetHostServiceAction(BaseModel):
 
 Action = Annotated[
     Union[
-        SetServiceAction, SetGroupAction, SetClientAction,
+        SetServiceAction, SetGroupAction, SetClientAction, SetClientServiceAction,
         SetProtectionAction, AddRuleAction, RemoveRuleAction,
         SetHostServiceAction,
     ],

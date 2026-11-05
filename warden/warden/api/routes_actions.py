@@ -23,7 +23,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from ..auth import actor, signed_in_user
-from ..models import AdGuardStatus, DeviceOverride, ServiceState, StateSnapshot, utcnow
+from ..models import AdGuardStatus, ServiceState, StateSnapshot
 
 log = logging.getLogger("warden.actions")
 router = APIRouter()
@@ -255,7 +255,7 @@ async def run_quick_action(aid: str, request: Request) -> StateSnapshot:
 
     detail = f"{action.label}: {', '.join(applied) if applied else 'nothing changed'}"
     if action.revert_after_minutes and prior:
-        ctx.engine.arm_quick_revert(aid, action.label, prior, action.revert_after_minutes)
+        ctx.dispatch.arm_quick_revert(aid, action.label, prior, action.revert_after_minutes)
         detail += f" (reverts in {action.revert_after_minutes}m)"
     # a quick action is a manual choice: hold its switches against the evaluator
     # (its own timed revert clears the hold when it restores things)
@@ -306,28 +306,40 @@ async def action_group(body: GroupBody, request: Request) -> StateSnapshot:
 
 @router.post("/actions/client")
 async def action_client(body: ClientBody, request: Request) -> StateSnapshot:
+    """A whole device on or off by hand. On = every one of its services unblocked
+    until the next reset (overrides.py, the same as the Devices page); off = those
+    unblocks ended and everything on it blocked."""
     ctx = request.app.state.ctx
     who = actor(request)
-    # A manual per-device flip is a hold like any other. Pins have no device
-    # dimension, so an unblock records the DeviceOverride the group writer already
-    # honours (before the write — same reasoning as routes_devices.unblock_device);
-    # a manual block withdraws any standing exemption.
-    if body.state is ServiceState.allowed:
-        ctx.db.upsert_override(DeviceOverride(
-            client=body.client, kind="unblock",
-            created_at=utcnow().isoformat(), expires_at=_pin_expiry(ctx), actor=who))
-    else:
-        ctx.db.delete_override(body.client)
     try:
-        await _mutate(
-            ctx, who, "set_client", body.client, body.state.value,
-            lambda: ctx.adguard.set_client(body.client, body.state),
-        )
-    except Exception:
         if body.state is ServiceState.allowed:
-            ctx.db.delete_override(body.client)   # no phantom exemption
-        raise
+            await ctx.unblocks.unblock(body.client, [], "reset", who)
+        else:
+            ctx.db.delete_unblocks(body.client)
+            await _mutate(ctx, who, "set_client", body.client, body.state.value,
+                          lambda: ctx.adguard.set_client(body.client, body.state))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     return await ctx.adguard.snapshot()
+
+
+# ── reset: every manual control away, back to the rules ──────────────────────
+@router.get("/actions/reset")
+async def reset_preview(request: Request) -> dict:
+    """What Reset would clear and change (reset.py). Changes nothing."""
+    from ..reset import plan
+    return await plan(request.app.state.ctx)
+
+
+@router.post("/actions/reset")
+async def reset_now(request: Request) -> dict:
+    from ..reset import reset
+    ctx = request.app.state.ctx
+    try:
+        return await reset(ctx, actor(request))
+    except Exception as e:
+        await ctx.audit(actor(request), "reset", "manual controls", f"failed: {e}", ok=False)
+        raise HTTPException(status_code=502, detail=str(e))
 
 
 # Reasons that are really "the kids want to stream" — the one justification that is

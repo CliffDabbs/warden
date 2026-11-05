@@ -19,10 +19,12 @@ async def get_state(request: Request) -> dict:
 
     `holds` rides alongside (not inside) the snapshot: manual flips the dynamic
     evaluator must not undo, keyed "group/service", so the UI can badge them.
+    `unblocks` likewise: services unblocked by hand on one device, keyed by device.
     """
     ctx = request.app.state.ctx
     snap = await ctx.adguard.snapshot()
-    return {**snap.model_dump(mode="json"), "holds": _holds(ctx)}
+    return {**snap.model_dump(mode="json"), "holds": _holds(ctx),
+            "unblocks": device_unblocks(ctx)}
 
 
 def _holds(ctx) -> dict:
@@ -30,6 +32,16 @@ def _holds(ctx) -> dict:
     return {f"{g}/{svc}": {"state": row["state"], "since": row.get("created_at", ""),
                            "expires_at": row.get("expires_at", "")}
             for (g, svc), row in ctx.db.active_pins(utcnow().isoformat()).items()}
+
+
+def device_unblocks(ctx) -> dict:
+    """{device: [{service, until, expires_at, actor}]} — for the dashboard's badges."""
+    out: dict = {}
+    for u in ctx.db.list_unblocks():
+        out.setdefault(u.client, []).append(
+            {"service": u.service, "until": u.until, "expires_at": u.expires_at,
+             "actor": u.actor})
+    return out
 
 
 def _auth_block(ctx, request: Request) -> dict:
@@ -41,11 +53,13 @@ def _auth_block(ctx, request: Request) -> dict:
     auth = ctx.auth
     if auth is None or not auth.enabled:
         return {"enabled": False, "public_view": True, "user": None,
-                "can_control": True, "accounts": 0}
+                "can_control": True, "can_run": True, "role": "parent", "accounts": 0}
     from ..auth import signed_in_user
     who = signed_in_user(request)
+    role = auth.role(request.cookies)
     return {"enabled": True, "public_view": auth.public_view, "user": who,
-            "can_control": who is not None, "accounts": len(auth.usernames)}
+            "can_control": role == "parent", "can_run": role in ("parent", "kid"),
+            "role": role, "accounts": len(auth.usernames)}
 
 
 @router.get("/status")

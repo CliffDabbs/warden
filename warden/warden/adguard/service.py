@@ -39,10 +39,17 @@ class Backend(Protocol):
     async def get_user_rules(self) -> tuple[list[str], bool]: ...
     async def set_client_services(self, name: str, services: list[str]) -> None: ...
     async def add_client(self, client: dict[str, Any]) -> None: ...
+    async def update_client(self, name: str, fields: dict[str, Any]) -> None: ...
     async def set_protection(self, enabled: bool) -> None: ...
     async def add_user_rule(self, rule: str) -> None: ...
     async def remove_user_rule(self, rule: str) -> None: ...
     async def close(self) -> None: ...
+    # read-only, for the query-log collector (warden/querylog.py)
+    async def get_blocked_services_catalog(self) -> list[dict[str, Any]]: ...
+    async def get_clients_payload(self) -> dict[str, Any]: ...
+    async def get_querylog(self, limit: int, older_than: str = "") -> dict[str, Any]: ...
+    async def get_querylog_config(self) -> dict[str, Any]: ...
+    async def get_stats(self) -> dict[str, Any]: ...
 
 
 def build_adguard(settings: Settings, config: WardenConfig) -> "AdGuardService":
@@ -61,10 +68,10 @@ class AdGuardService:
         self._live: Optional[AdGuardClient] = None
         self._backend: Backend = self._fake
         self._connected = False
-        # Names currently exempt from group writes. main.py points this at the DB;
-        # a callable (not a set) so the service stays free of storage concerns and
-        # every write sees the live answer rather than a stale copy.
-        self.active_overrides: Callable[[], set[str]] = lambda: set()
+        # {device: {service, ...}} a parent has unblocked by hand: group writes leave
+        # exactly those services on exactly that device alone. main.py points this at
+        # the DB; a callable so every write sees the live answer, not a stale copy.
+        self.exemptions: Callable[[], dict[str, set[str]]] = lambda: {}
 
     # ── lifecycle ────────────────────────────────────────────────────────────
     async def connect(self) -> None:
@@ -118,8 +125,11 @@ class AdGuardService:
             (g for g in self.config.groups if g.match_tags),
             key=lambda g: -len(g.match_tags),      # stable: config order breaks ties
         )
-        out = list(self.config.clients)
-        claimed = {c.name for c in out}
+        # `unmanaged:` outranks everything, tags and `clients:` alike: the household
+        # wants the Shield always allowed, and it carries device_tv like the TV does.
+        hands_off = set(self.config.unmanaged)
+        out = [c for c in self.config.clients if c.name not in hands_off]
+        claimed = {c.name for c in out} | hands_off
         for raw in raw_clients:
             name = raw.get("name")
             if not name or name in claimed:        # explicit config entry wins
@@ -144,10 +154,10 @@ class AdGuardService:
         """Public: membership as it stands in AdGuard right now (used for validation)."""
         return self._resolve_clients(await self._backend.get_clients())
 
-    async def list_devices(self, overrides: Optional[dict[str, Any]] = None) -> list[DeviceInfo]:
+    async def list_devices(self, unblocks: Optional[dict[str, list]] = None) -> list[DeviceInfo]:
         """EVERY device AdGuard knows, not just the managed ones.
 
-        The override page needs the full picture — an unmanaged device is still worth
+        The Devices page needs the full picture — an unmanaged device is still worth
         showing so it's obvious why nothing is being blocked on it.
         """
         raws = await self._backend.get_clients()
@@ -170,17 +180,18 @@ class AdGuardService:
                 managed_blocked=[s for s in managed if s in blocked],
                 managed_total=len(managed),
                 use_global_blocked_services=bool(raw.get("use_global_blocked_services")),
-                override=(overrides or {}).get(name),
+                unblocks=list((unblocks or {}).get(name) or []),
+                unmanaged=name in set(self.config.unmanaged),
             ))
         out.sort(key=lambda d: (d.group is None, d.group or "", d.name.lower()))
         return out
 
-    async def set_device_services(self, name: str, state: ServiceState) -> None:
-        """Block/allow a device's managed services, ignoring any override.
+    async def set_device_states(self, name: str, states: dict[str, ServiceState]) -> list[str]:
+        """Put some of a managed device's services into the given states, in one write.
 
-        `set_client` refuses unknown names and is the path rules take; this is the
-        override page's direct lever, used when the exemption is being created or
-        lifted and so must not be blocked by itself.
+        The Devices page's and Reset's direct lever: it ignores the device's unblocks,
+        because it is what creates, ends and realigns them. Only services the device's
+        group manages may be named. → the services that actually changed.
         """
         raws = await self._backend.get_clients()
         cc = next((c for c in self._resolve_clients(raws) if c.name == name), None)
@@ -189,11 +200,41 @@ class AdGuardService:
             raise ValueError(f"client not present in AdGuard: {name!r}")
         if cc is None:
             raise ValueError(f"device is not in any Warden group: {name!r}")
-        svc_ids = {s.id for s in self.config.services_for_group(cc.group)}
+        managed = {s.id for s in self.config.services_for_group(cc.group)}
+        bad = sorted(set(states) - managed)
+        if bad:
+            raise ValueError(f"{name} ({cc.group}) has no managed service {', '.join(bad)}")
         blocked = set(raw.get("blocked_services") or [])
-        new = (blocked | svc_ids) if state is ServiceState.blocked else (blocked - svc_ids)
+        new = set(blocked)
+        for svc, st in states.items():
+            (new.add if st is ServiceState.blocked else new.discard)(svc)
         if new != blocked:
             await self._backend.set_client_services(name, sorted(new))
+        return sorted(blocked ^ new)
+
+    async def set_client_ids(self, name: str, ids: list[str]) -> None:
+        """Replace an AdGuard client's identifiers (its addresses). devicewatch.py
+        calls this when a device's address moves."""
+        await self._backend.update_client(name, {"ids": list(ids)})
+
+    async def add_client(self, name: str, ids: list[str], tags: list[str],
+                         blocked: list[str]) -> None:
+        """A new persistent AdGuard client — a device brought under control."""
+        await self._backend.add_client({
+            "name": name, "ids": list(ids), "tags": list(tags),
+            "use_global_settings": True, "use_global_blocked_services": False,
+            "blocked_services": sorted(set(blocked)), "upstreams": [],
+            "filtering_enabled": True, "parental_enabled": False,
+            "safebrowsing_enabled": False, "safe_search": {"enabled": False},
+        })
+
+    async def add_client_tags(self, name: str, tags: list[str]) -> None:
+        """Bring an existing AdGuard client into a group by giving it the group's tags."""
+        cur = await self._backend.get_client(name)
+        if cur is None:
+            raise ValueError(f"client not present in AdGuard: {name!r}")
+        merged = sorted(set(cur.get("tags") or []) | set(tags))
+        await self._backend.update_client(name, {"tags": merged})
 
     # ── reads ────────────────────────────────────────────────────────────────
     async def status(self) -> AdGuardStatus:
@@ -207,6 +248,34 @@ class AdGuardService:
             protection_enabled=raw.get("protection_enabled"),
             url=self.url, detail="",
         )
+
+    # ── query-log reads (the Attempts page; never written to) ────────────────
+    async def query_log(self, limit: int, older_than: str = "") -> dict[str, Any]:
+        return await self._backend.get_querylog(limit, older_than)
+
+    async def query_log_config(self) -> dict[str, Any]:
+        return await self._backend.get_querylog_config()
+
+    async def stats(self) -> dict[str, Any]:
+        return await self._backend.get_stats()
+
+    async def blocked_services_catalog(self) -> list[dict[str, Any]]:
+        return await self._backend.get_blocked_services_catalog()
+
+    async def directory(self) -> dict[str, Any]:
+        """Everything needed to name an address, from ONE /control/clients read.
+
+        `clients` are the persistent clients, `auto_clients` the names AdGuard found
+        itself, and `groups` maps a persistent client's name to its Warden group —
+        membership exactly as list_devices decides it, never re-derived elsewhere.
+        """
+        payload = await self._backend.get_clients_payload()
+        raws = payload.get("clients") or []
+        return {
+            "clients": raws,
+            "auto_clients": payload.get("auto_clients") or [],
+            "groups": {c.name: c.group for c in self._resolve_clients(raws)},
+        }
 
     async def list_clients(self) -> list[ClientState]:
         """Managed devices (config-named + tag-matched), flagged if absent from AdGuard."""
@@ -291,6 +360,25 @@ class AdGuardService:
         if new != blocked:
             await self._backend.set_client_services(client, sorted(new))
 
+    async def set_client_service(self, client: str, service: str,
+                                 state: ServiceState) -> None:
+        """Block/allow ONE service on ONE device.
+
+        Same write as `set_client`, over a set of one. Kept separate rather than
+        folded in with a default argument because the two mean different things to a
+        reader of the audit log: "everything off for Luke's laptop" and "YouTube off
+        for Luke's laptop" should not look alike after the fact.
+        """
+        cur = await self._backend.get_client(client)
+        if cur is None:
+            raise ValueError(f"client not present in AdGuard: {client!r}")
+        if not any(s.id == service for s in self.config.services):
+            raise ValueError(f"unknown service: {service!r}")
+        blocked = set(cur.get("blocked_services") or [])
+        new = (blocked | {service}) if state is ServiceState.blocked else (blocked - {service})
+        if new != blocked:
+            await self._backend.set_client_services(client, sorted(new))
+
     async def set_protection(self, enabled: bool) -> None:
         await self._backend.set_protection(enabled)
 
@@ -298,15 +386,18 @@ class AdGuardService:
         """Add/remove `svc_ids` in each existing group client's blocked_services."""
         raws = await self._backend.get_clients()
         by_name = {c.get("name"): c for c in raws}
-        exempt = self.active_overrides()
+        exempt = self.exemptions()
         for cc in self._members(group, self._resolve_clients(raws)):
             raw = by_name.get(cc.name)
             if raw is None:                        # skip devices not yet in AdGuard
                 continue
-            if cc.name in exempt:                  # manual unblock outranks the group
+            # a service unblocked by hand on this device outranks the group write;
+            # the device's other services follow the group as usual
+            mine = svc_ids - set(exempt.get(cc.name) or ())
+            if not mine:
                 continue
             blocked = set(raw.get("blocked_services") or [])
-            new = (blocked | svc_ids) if state is ServiceState.blocked else (blocked - svc_ids)
+            new = (blocked | mine) if state is ServiceState.blocked else (blocked - mine)
             if new != blocked:                     # only write when something changes
                 await self._backend.set_client_services(cc.name, sorted(new))
 
