@@ -67,7 +67,17 @@ _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 # own sources and wakes only the rules already watching his work (checknow.py), which
 # then decide exactly as they would at their next look, once every couple of minutes
 # at most. It cannot say what the answer is — at worst Warden looks a little sooner.
-_PUBLIC_WRITE = {"/api/practice/attempt", "/api/practice/check-now"}
+#
+# The last two are his "spot the mistakes": a check of the words he tapped, and
+# "another passage". Narrow the same way as /attempt: the server holds where the
+# mistakes are and judges the taps, answering only with counts, so a forged request
+# can't claim the day's tick without finding them; and a new passage only ever adds
+# one to do (the model writes the first few a day, the list the rest).
+_PUBLIC_WRITE = {"/api/practice/attempt", "/api/practice/check-now",
+                 "/api/practice/spot", "/api/practice/spot/new",
+                 # the grid of back-to-front digits: asking to see it, and each tap on
+                 # it — judged on the server like a written number, against its clock
+                 "/api/practice/mirror/start", "/api/practice/mirror/tap"}
 
 # What a KID account may POST. Running a source is "go and look again"; running a rule
 # is "apply the rule you already wrote, now". Neither invents a decision — the rule's
@@ -104,7 +114,10 @@ _USERNAME_OK = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 #   * /api/devices — MAC addresses, and every unknown address on the network with what
 #     it streams: the same "which devices get round the blocks" list as /api/attempts.
 #   * /api/actions/reset — the reset preview: what is unblocked by hand, and where.
-_ADMIN_READ_EXACT = {"/api/llm", "/api/attempts", "/api/devices", "/api/actions/reset"}
+#   * /api/timeouts — the reasons a parent gave for taking a service away, and the
+#     record of each. His strip (/api/practice/today) says what and until when.
+_ADMIN_READ_EXACT = {"/api/llm", "/api/attempts", "/api/devices", "/api/actions/reset",
+                     "/api/timeouts"}
 _ADMIN_READ_PREFIX = ("/api/llm/", "/api/handwriting/pages")
 _ADMIN_READ_RE = re.compile(r"^/api/hosts/[^/]+/discover$")
 

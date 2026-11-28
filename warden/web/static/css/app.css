@@ -356,6 +356,59 @@ code { font-family: var(--mono); font-size: 0.86em; }
 .hostsvc-state.is-down { background: var(--danger-soft); color: var(--danger); }
 .hostsvc-state.is-unknown { background: var(--surface-hi); color: var(--text-faint); }
 
+/* ── timeouts: a service taken away from a child for a run of days ─────────── */
+.timeout-bar {
+  background: var(--surface); border: 1px solid var(--border);
+  border-left: 3px solid var(--danger);
+  border-radius: var(--radius); padding: 14px 16px; margin-bottom: 16px;
+}
+.timeout-title {
+  font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--danger);
+}
+.timeout-sub { font-size: 11.5px; color: var(--text-faint); margin: 4px 0 11px; line-height: 1.45; }
+.timeout-row {
+  display: flex; align-items: flex-start; gap: 11px; flex-wrap: wrap;
+  background: var(--surface-2); border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm); padding: 11px 13px; margin-bottom: 8px;
+}
+.timeout-ico { font-size: 18px; line-height: 1.3; }
+.timeout-meta { min-width: 0; flex: 1 1 240px; }
+.timeout-name { font-size: 13.5px; font-weight: 600; }
+.timeout-detail { font-size: 11.5px; color: var(--text-faint); margin-top: 2px; line-height: 1.4; }
+.timeout-today { margin-top: 6px; font-size: 12px; font-weight: 600; }
+.timeout-today.is-ok { color: var(--ok); }
+.timeout-today.is-warn { color: var(--warn); }
+.timeout-today.is-bad { color: var(--danger); }
+.timeout-history { margin-top: 6px; }
+.timeout-history summary { cursor: pointer; font-size: 11.5px; color: var(--text-muted); }
+.timeout-history ul { margin: 4px 0 0; padding-left: 18px; font-size: 11.5px; color: var(--text-muted); line-height: 1.5; }
+.timeout-actions { display: flex; gap: 6px; flex-wrap: wrap; align-self: center; }
+/* a parent's door through it: open on one device, for a while */
+.timeout-open { margin-top: 8px; display: flex; flex-direction: column; gap: 5px; }
+.timeout-open-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.timeout-open-form { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.timeout-open-form select { padding: 4px 6px; font-size: 12px; }
+.timeout-open-form .hint { font-size: 11px; }
+.timeout-form { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+.timeout-form-lbl { font-size: 12.5px; font-weight: 600; color: var(--text-muted); }
+.timeout-form select { padding: 6px 8px; font-size: 13px; }
+.timeout-form input.timeout-days { width: 64px; padding: 6px 8px; }
+.timeout-form input.timeout-reason { flex: 1 1 180px; min-width: 140px; width: auto; padding: 6px 9px; }
+.badge-timeout { background: var(--danger-soft); color: var(--danger); border-color: transparent; white-space: nowrap; }
+/* the child's strip: what is off, until when, and what tonight does about it */
+.today-timeouts { margin: 0 0 10px; display: flex; flex-direction: column; gap: 8px; }
+.today-timeout {
+  padding: 12px 16px; border-radius: var(--radius-sm);
+  background: var(--danger-soft); border: 1px solid rgba(255, 107, 107, 0.35);
+}
+.today-timeout-head {
+  font-size: 16px; font-weight: 700; color: var(--danger);
+  display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap;
+}
+.today-timeout-left { font-size: 12.5px; font-weight: 600; color: var(--text-muted); }
+.today-timeout-sub { margin-top: 4px; font-size: 14px; color: var(--text); line-height: 1.45; }
+
 /* ── accessible switch (toggle) ─────────────────────────────────────────────*/
 .switch { position: relative; display: inline-flex; align-items: center; cursor: pointer; }
 .switch input {
@@ -1024,6 +1077,38 @@ textarea::placeholder, input::placeholder { color: var(--text-faint); }
   background: var(--surface-2); color: var(--text-muted); font-size: 14px; line-height: 1.45;
 }
 .today-answer.is-right { background: var(--ok-soft); color: var(--ok); font-weight: 650; }
+/* extra credit: the A4 page for a day off a timeout */
+.today-extra { background: var(--warn-soft); border: 1px dashed var(--warn); }
+.today-extra .today-passage-lbl { color: var(--warn); }
+.today-extra-sub { margin-top: 4px; font-size: 14px; color: var(--text-muted); line-height: 1.45; }
+.today-extra-last {
+  margin-top: 8px; padding: 8px 12px; border-radius: var(--radius-sm);
+  background: var(--surface-2); color: var(--text); font-size: 14px; line-height: 1.45;
+}
+.today-extra-text { margin-top: 10px; font-size: 16px; }
+/* spot the mistakes: each word is a button he taps */
+.spot-words { margin-top: 8px; font-size: 18px; line-height: 2.1; color: var(--text); }
+.spot-word {
+  font: inherit; color: inherit; background: transparent; border: 2px solid transparent;
+  border-radius: 6px; padding: 0 3px; margin: 0 -1px; cursor: pointer; line-height: 1.5;
+}
+.spot-word:hover { background: var(--surface-hi); }
+.spot-word.is-hint { background: var(--warn-soft); }
+.spot-word.is-marked { border-color: var(--danger, #e5484d); background: var(--danger-soft, rgba(229, 72, 77, 0.14)); }
+.spot-word:disabled { cursor: default; }
+.spot-feedback {
+  margin-top: 8px; padding: 8px 12px; border-radius: var(--radius-sm);
+  background: var(--surface-2); color: var(--text); font-size: 15px; line-height: 1.45;
+}
+.spot-actions { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 8px; }
+.spot-done { font-size: 16px; font-weight: 700; color: var(--ok); }
+.spot-fixes { margin: 6px 0 0; padding-left: 18px; font-size: 15px; line-height: 1.55; color: var(--text); }
+.spot-wrong { text-decoration: line-through; color: var(--text-muted); }
+.spot-why { color: var(--text-muted); }
+.spot-copy-lbl { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border-soft); }
+mark.spot-fixed { background: var(--ok-soft); color: inherit; border-radius: 3px; padding: 0 2px; }
+.spot-done-2 { margin-top: 10px; }
+.spot-compound { text-decoration: underline; text-decoration-color: var(--accent-hi); text-underline-offset: 3px; text-decoration-thickness: 2px; }
 .today-check { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
 .today-check-answer { display: flex; flex-direction: column; gap: 6px; width: 100%; }
 .today-check-line {
@@ -1062,6 +1147,24 @@ textarea::placeholder, input::placeholder { color: var(--text-faint); }
   font: 13px/1.5 inherit; color: var(--text);
 }
 .hw-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
+/* his spotting attempts, a row per passage (hwSpot → spotTracker) */
+.spot-track { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border-soft);
+  display: flex; flex-direction: column; gap: 6px; }
+.spot-track-scroll { overflow-x: auto; }
+.spot-track-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.spot-track-table th {
+  text-align: left; padding: 5px 8px; color: var(--text-faint); font-weight: 500;
+  border-bottom: 1px solid var(--border-soft); white-space: nowrap;
+}
+.spot-track-table td {
+  padding: 6px 8px; color: var(--text); vertical-align: top;
+  border-bottom: 1px solid var(--border-soft);
+}
+.spot-track-table tr.spot-track-day td {
+  padding-top: 12px; font-weight: 600; color: var(--text-muted); border-bottom: none;
+}
+.spot-track-table td.spot-track-none { color: var(--text-faint); }
+.spot-track-sub { display: block; margin-top: 2px; font-size: 11.5px; color: var(--text-faint); }
 @media (max-width: 560px) {
   .hw-page { flex-direction: column; }
   .hw-thumb { width: 100%; max-width: 220px; }
@@ -1233,3 +1336,47 @@ textarea::placeholder, input::placeholder { color: var(--text-faint); }
 .auto-guard label { font-size: 12px; color: var(--text-faint); }
 .auto-holds { margin-top: 16px; border-bottom: none; }
 .auto-holds label { font-size: 12.5px; color: var(--text-muted); }
+
+
+/* ── spot the back-to-front numbers ─────────────────────────────────────── */
+.mirror-how { margin-top: 10px; font-size: 18px; line-height: 1.5; color: var(--text); max-width: 34em; }
+.mirror-clock { height: 8px; margin: 14px 0 4px; border-radius: 4px; background: var(--surface-hi); overflow: hidden; }
+.mirror-clock-fill { height: 100%; width: 100%; background: var(--accent); transform-origin: left center;
+  animation-name: mirror-drain; animation-timing-function: linear; animation-fill-mode: forwards; }
+@keyframes mirror-drain { from { transform: scaleX(1); } to { transform: scaleX(0); background: var(--warn); } }
+.mirror-grid { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+.mirror-cell { position: relative; padding: 0; border: 2px solid var(--border); border-radius: 10px;
+  background: var(--surface); line-height: 0; cursor: default; touch-action: manipulation; }
+.mirror-grid.is-live .mirror-cell { cursor: pointer; }
+.mirror-grid.is-live .mirror-cell:hover { border-color: var(--accent); }
+.mirror-cell.is-found { border-color: var(--ok); background: rgba(62, 207, 142, 0.14); }
+.mirror-cell.is-missed { border-color: var(--warn); background: var(--warn-soft); }
+.mirror-cell.is-wrong { border-color: var(--danger, #e5484d); background: var(--danger-soft, rgba(229, 72, 77, 0.14)); }
+.mirror-cell:disabled { opacity: 1; }
+.mirror-canvas { display: block; }
+.mirror-tag { position: absolute; left: 0; right: 0; bottom: 3px; font-size: 9px; line-height: 1.1;
+  font-weight: 650; text-align: center; color: var(--text); }
+.mirror-sub { margin-top: 8px; color: var(--text-muted); max-width: 40em; }
+
+/* ── the day's challenge (after the mistakes) ───────────────────────────── */
+.challenge { margin-top: 12px; }
+.challenge-prompt { margin-top: 6px; color: var(--text); max-width: 46em; }
+.challenge-clues { margin: 8px 0 0; padding-left: 20px; font-size: 17px; font-weight: 600; color: var(--text); }
+.challenge-passage { margin-top: 8px; }
+.challenge-aid { margin-top: 10px; font-family: ui-monospace, Consolas, monospace; font-size: 13px;
+  letter-spacing: 1px; color: var(--text-muted); }
+.challenge-q { margin-top: 14px; padding: 8px 10px; border-radius: 8px; }
+.challenge-q.is-hint { background: var(--warn-soft); }
+.challenge-q-text { font-size: 16px; font-weight: 600; color: var(--text); }
+.challenge-options, .challenge-pool, .challenge-built { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.challenge-option, .challenge-chip { padding: 7px 12px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); color: var(--text); font: inherit; font-size: 16px; cursor: pointer; }
+.challenge-option:hover, .challenge-chip:hover { background: var(--surface-hi); }
+.challenge-option.is-picked { border-color: var(--accent); background: var(--accent-soft, rgba(109, 140, 255, 0.18)); }
+.challenge-built { min-height: 46px; padding: 8px; border: 1px dashed var(--border); border-radius: 8px;
+  align-items: center; }
+.challenge-built.is-empty { color: var(--text-muted); font-size: 14px; }
+.challenge-chip.is-placed { border-color: var(--accent); }
+.challenge-chip.is-used { visibility: hidden; }
+.challenge-option:disabled, .challenge-chip:disabled { cursor: default; }
+.challenge > .btn-sm { margin-top: 10px; }

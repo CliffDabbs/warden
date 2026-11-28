@@ -61,9 +61,16 @@ unmanaged: ["Shield"]
 # AdGuard when it moves — no static IPs needed. Until the login below exists it can
 # only warn: a device gone quiet, or an address that now looks like a different kind
 # of device. The Devices tab says which.
+#
+# A docked laptop is known by the NAME it gives DHCP, not by MAC — a Surface Dock has
+# its own network adapter (2026-11-06: Luke's laptop on Asta's dock came up as an
+# unknown .170). Every poll Warden reads pfSense's registered names, follows each
+# device to every address under its name, and gives up any address registered to
+# another device — so Asta's work laptop on her dock is never given Luke's rules.
+# 30s: the gap between docking somewhere new and the rules following is one poll.
 network:
   leases_host: pfsense
-  poll_seconds: 300
+  poll_seconds: 30
   silent_hours: 48
 
 # Each service becomes a toggle in the UI, per listed group. 'id' must be a valid
@@ -105,10 +112,11 @@ subjects:
   - id: asta
     name: Asta Dabbs
 
-# The day's work, besides Atom. Nothing comes on until all three are done — the rule
-# (seed-3, in the Rules tab) reads the two signals these publish:
-#   practice.luke.numbers_done_today      five numbers right on the Numbers page
-#   handwriting.luke.up_to_date           his handwriting page — every other day
+# The day's work, besides Atom. Nothing comes on until all four are done — the rule
+# (seed-3, in the Rules tab) reads the three signals these publish:
+#   practice.luke.numbers_done_today         five numbers right on the Numbers page
+#   handwriting.luke.mistakes_spotted_today  the mistakes found in a passage — EVERY day
+#   handwriting.luke.up_to_date              his handwriting page — every other day
 # (Until 2026-10-17 ten numbers bought an hour of YouTube on his laptop by themselves,
 # Atom or no Atom. They are a gate now, not a purchase.)
 practice:
@@ -121,6 +129,31 @@ practice:
   # gets the last answer back.
   check_refresh: [atom]
   check_cooldown_seconds: 120
+  # Spot the ones that are back to front (2026-11-28). He writes nearly all of them the
+  # right way round now, so every other number is the other half of the skill: a grid
+  # of 10-20 digits, 1-3 of them back to front, and 5 seconds to tap those. It takes
+  # turns with writing a number — the day's five are write, spot, write, spot, write —
+  # and one he misses (a wrong tap, or out of time) comes round again as a new grid.
+  mirror:
+    enabled: true
+    seconds: 5
+    min_cells: 10
+    max_cells: 20
+    max_reversed: 3
+
+# A timeout: one service taken away from one child for a run of days, as a punishment,
+# with the day's work still expected (warden/timeouts.py; the Dashboard's "Timeouts"
+# box). Nothing opens that switch while it stands — not a rule, not a hand-set switch,
+# not a device unblock, not Reset. Every evening at `extend_at` it asks whether the
+# day's work was done; a day it wasn't adds `extend_days`. "Done" is `work_rule`'s own
+# true verdict that day — the same judgement that switches his screens on — so there is
+# one definition of a day's work, not two. 2026-11-16: Luke, warned, got five days
+# without YouTube.
+timeouts:
+  work_rule: seed-3
+  extend_at: "20:00"
+  extend_days: 1
+  default_days: 5
 
 # The handwriting page. Luke copies out the day's passage by hand with TODAY'S DATE AT
 # THE TOP and scans it; the scanner saves it into `inbox`, Warden reads it with Claude
@@ -180,9 +213,62 @@ handwriting:
     start_day: 2026-10-29         # the list until then: today's (28th) is already set
     start_words: 40
     grow_words: 1
+    # Working towards the Kent Test (2026-11-08): the question takes turns between
+    # "find it in the passage", "find a word that means…" and "…the opposite of…".
     question: true
     copy_share: 0.8             # writing_decides on: at least 80% of the passage's words…
     copy_match: 0.5             # …and at least half of it recognisably there, in order
+  # Spot the mistakes — EVERY day, though the page is every other day (2026-11-08,
+  # towards the Kent Test's punctuation questions). Warden puts mistakes into a passage
+  # (in code: warden/proofread.py) — a capital letter, an apostrophe, a comma in a list,
+  # a full stop — and he taps the words that are wrong on the Numbers tab; then he
+  # finds its compound words (sand + castle). A writing day's is the passage he then
+  # copies, the right way; a day off's is one just for spotting. "Another passage"
+  # gives him a new one any time; any one finished is the day's tick.
+  spot:
+    mistakes: 4                 # one of each kind above the passage can carry
+    hint_after: 3               # checks before the sentence still holding one is shaded
+                                # (and, like every clue, only once a check found half)
+    new_per_day: 10             # "another passage": model-written up to this, then the list
+  # The step after the mistakes — a different kind of English challenge each day
+  # (2026-11-28; warden/challenge.py), where it used to be compound words every time.
+  # Which kinds take turns is read off Atom: Warden keeps Atom's score for every topic
+  # (the Atom source fetches them on each run), each kind of challenge follows a few
+  # Atom topics, and his weakest `areas` kinds are the ones in rotation — whichever he
+  # has gone longest without is next. The Numbers tab shows a parent the list and the
+  # Atom scores behind it. The kinds: comprehension, shuffled (sentences), synonyms,
+  # antonyms, pronouns, compounds, odd_one_out, sequences (letters).
+  challenge:
+    enabled: true
+    areas: 6                    # how many kinds take turns: his weakest this many
+    kinds: []                   # empty = any of them; or name the only ones allowed
+  # Neatness (2026-11-28): every scanned page is also marked on HOW it is written —
+  # straight lines, letter size, word spacing, letter shapes, tidiness; 0-4 each, so a
+  # score out of 20 (held as 0-1). Two reads of the page, averaged. `minimum` is the
+  # bar: a page under it doesn't count, and he is told the one thing to work on and to
+  # write it again. Set from his first twenty pages, which ran from 7 to 12.5 out of
+  # 20 with 10 in the middle: 0.5 = 10 out of 20, "at least as neat as your usual
+  # page". Raise it as he improves; 0.45 would have failed only his scruffiest page.
+  # decides: false = marked and shown, and decides nothing. A parent's "Count it"
+  # always wins.
+  quality:
+    enabled: true
+    decides: true
+    minimum: 0.5
+    reads: 2
+  # Extra credit (2026-11-16): while a timeout stands, his strip also offers a LONGER
+  # passage — about an A4 side — to copy out for a day off it. It earns the day only if
+  # Warden can read back at least `legibility` of it (spelling forgiven — it's "can it
+  # be read", not a spelling test). Warden tells an extra page from the daily one by
+  # which passage it matches; the date rule still applies. One passage at a time, a
+  # fresh one once it has earned the day; a page that falls short leaves the same
+  # passage up to try again. `per_day` pages a day can earn it, `days_off` each.
+  extra:
+    enabled: true
+    words: 200
+    legibility: 0.95
+    days_off: 1
+    per_day: 1
 
 # The Attempts tab: who tried to reach which service. Warden reads AdGuard's query log
 # every few seconds and keeps its own hourly tally, because AdGuard's log could not
@@ -553,6 +639,16 @@ signals:
     source: handwriting
     subject: luke
     describe: "Why Luke's handwriting page hasn't counted today (no page yet, no date, the wrong date, the date not at the top, waiting for a parent — and, only if the writing is being checked, a problem with the writing); empty once it has, or on a day off"
+  - key: "handwriting.luke.mistakes_spotted_today"
+    type: bool
+    source: handwriting
+    subject: luke
+    describe: "Luke has done today's spotting — every day there is a passage with capital-letter and punctuation mistakes in it (apostrophes and commas in lists among them), and this is true once he has found every mistake in a passage and then every compound word in it (any passage, if he asked for more)"
+  - key: "handwriting.luke.passages_spotted_today"
+    type: number
+    source: handwriting
+    subject: luke
+    describe: "How many passages Luke has found all the mistakes in today — one is the day's work, more is extra practice he chose to do"
 
 # Rules the system ships with (also editable/creatable in the UI). Each is authored
 # in plain English and compiled to a typed AST on load. These three are the user's

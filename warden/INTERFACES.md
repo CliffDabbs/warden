@@ -109,12 +109,14 @@ blanket baseline. Host-service steps are global and never auto-reverted.
 ### Devices — `api/routes_devices.py`, `overrides.py`, `devicewatch.py`, `leases.py`
 
 Rebuilt 2026-11-04. **Per-service device unblocks** (`device_unblocks`, one row per device
-and service, `DeviceUnblock{client, service, created_at, expires_at, actor, until}`):
-`AdGuardService._apply` subtracts a device's unblocked services from every group write
-(`ctx.adguard.exemptions()` → `{device: {service}}`). `until` is `reset` (ends when a
-`reset`-policy rule writes that switch — `Dispatcher.execute` calls
-`DeviceUnblocks.end_for_reset` before the write, as it clears pins; 04:00 safety net) or
-`2h`. Expiry by clock re-aligns the device (`DeviceUnblocks.in_line`: pin → unanimous
+and service, `DeviceUnblock{client, service, created_at, expires_at, actor, until,
+despite}`): `AdGuardService._apply` subtracts a device's unblocked services from every
+group write (`ctx.adguard.exemptions()` → `{device: {service}}`). `until` is `reset`
+(ends when a `reset`-policy rule writes that switch **blocked** — `Dispatcher.execute`
+calls `DeviceUnblocks.end_for_reset` before a shutting write, as it clears pins; a
+scheduled rule merely opening the switch leaves unblocks be, since 2026-11-16; 04:00
+safety net) or `2h`. `despite` (a timeout id) marks the one door through a timeout — see
+Timeouts. Expiry by clock re-aligns the device (`DeviceUnblocks.in_line`: pin → unanimous
 non-exempt peers → `reset.last_words` → blocked), never a blanket block. The old
 whole-device `overrides` rows are converted once at start-up (`migrate_legacy`).
 **`unmanaged:`** (config) names AdGuard clients `_resolve_clients` never returns — no
@@ -131,7 +133,7 @@ All parents only (`/api/devices` is in `_ADMIN_READ_EXACT`; the rest are mutatio
 | Method | Path | Does | Body | Response | Non-200 |
 |---|---|---|---|---|---|
 | GET | `/api/devices` | Every AdGuard client (managed or not) with its unblocks and identity; the to-sort list; issues; recent moves; the watch's status. | — | `{devices: [DeviceInfo + identity], groups: {group: [service]}, until: ["reset","2h"], issues[], unknown[], ignored[], moves[], watch: {last_run, following, querylog, leases: {configured, ok, server, count, at, error}}}` | **401** not a parent |
-| POST | `/api/devices/unblock` | Unblock services (all of the group's, if empty) on one managed device. Rows recorded before the write; deleted again if it fails. | `{client, services: [], until: "reset"\|"2h"}` | `{ok, unblocks: [DeviceUnblock]}` | **400** not managed / unknown service / unknown `until`; **502** AdGuard |
+| POST | `/api/devices/unblock` | Unblock services (all of the group's, if empty) on one managed device. Rows recorded before the write; deleted again if it fails. `despite: true` opens a switch a timeout holds, on this device, for the named services only (a row's `despite` = the timeout id); without it a held service is refused by name (400) or left out of "all". | `{client, services: [], until: "reset"\|"2h", despite: false}` | `{ok, unblocks: [DeviceUnblock]}` | **400** not managed / unknown service / unknown `until` / held by a timeout; **502** AdGuard |
 | DELETE | `/api/devices/unblock` | End some (or all) of a device's unblocks and put it back in line. | `{client, services: []}` (**required JSON body**) | `{ok, changed: [service]}` | **400** |
 | POST | `/api/devices/manage` | Bring a device under control: `ip`+`name` = new AdGuard client with the group's `match_tags`; `client` = give an existing client the tags. Bound, lined up with the group. | `{group, ip?, name?, client?}` | `{device, group, ips, macs, changed}` | **400** group has no `match_tags` / address taken / name taken / `unmanaged:` |
 | POST | `/api/devices/move` | A warning's fix: the device is now at `ip` (taken from any other client). | `{client, ip}` | `{device, ids, taken_from}` | **400** |
@@ -156,6 +158,74 @@ manual control (and any legacy `overrides`), writes each device once
 
 `/api/state` and the WS `state` frame carry `unblocks: {device: [{service, until,
 expires_at, actor}]}` alongside `holds`.
+
+### Timeouts — `api/routes_timeouts.py`, `timeouts.py`
+
+One service taken away from one child for a run of days, the day's work still expected
+(2026-11-16). A row in `timeouts` (`Timeout` in models.py): `subject`, `service`,
+`groups` (every group that exposes the service), `until` (a LOCAL date — the day it
+lifts; it stands on every day before), `history` (`[{at, by, change, until, why}]`),
+`checked_day`, `ended_at/by`.
+
+**The hold is in the write layer.** `AdGuardService.banned()` (wired to
+`Timeouts.banned()` → `{group: {service}}`) is consulted by `_apply`, `set_device_states`,
+`set_client` and `set_client_service`: a banned service is written **blocked** whatever
+was asked, and a device unblock does not shelter it. So a rule's `set_group … allowed`,
+a hand-set switch, a quick action, a device unblock and Reset all leave it shut. Callers
+say so: the dispatcher's note (`"youtube kept blocked — Luke's timeout until Sat 21 Nov"`,
+into the rule's `ActionResult.detail`), `POST /api/actions/service` **409** with
+`Timeouts.refusal()`, `/actions/group` and quick actions append `kept_note()` to their
+audit line and don't pin the banned switch, `DeviceUnblocks.unblock` refuses it by name
+(400) or leaves it out of "all", `reset.plan()` never proposes opening it (a door opened
+through it — below — is listed as a change back to `blocked`, by "Luke's timeout").
+
+**The one door (2026-11-16, same day):** a parent may open the switch on ONE device for
+a while — `POST /api/devices/unblock` with `despite: true` and the service **by name**
+("all" never opens it, whatever the flag). The `device_unblocks` row carries `despite` =
+the timeout's id; `AdGuardService.spared()` (wired to `db.live_unblocks(now,
+despite_only=True)` → `{device: {service}}`) is subtracted from the banned set per device
+in every write path (`_held(group, svc_ids, client)`), so the hold spares exactly that
+device while the row stands. It ends as every unblock ends — its 2 hours, the 8pm reset
+(`end_for_reset`), Reset, `DELETE /api/devices/unblock` — and the realign write puts the
+hold straight back (`in_line` → `set_device_states` → `_held`). A fresh timeout on the
+service (`_enforce`) deletes it with the rest. The parent view (`GET /api/timeouts`)
+carries `open_on: [{client, until, expires_at, actor, since}]`; the public views never
+do. Audit: `device.unblock` "youtube unblocked for 2 hours · youtube opened despite
+Luke's timeout — for anyone using this device".
+
+**The evening check.** `Timeouts.tick()` runs every 60s: a timeout whose `until` has
+arrived is lifted (`ended_by: "time"`; the switch is NOT opened — midnight, everything is
+off — the next write that opens it just isn't refused). From `timeouts.extend_at`
+(20:00), each standing timeout not yet `checked_day == today` is judged:
+`work_done(today)` = any `Evaluation` of `timeouts.work_rule` (seed-3) that local day with
+`mode == "on"` and `verdict.value is True`; none → `until += extend_days`, audit
+`timeout.extend` (ok=False); done → audit `timeout.kept`. No such rule → None, counted as
+not done and said. A timeout started after `extend_at` has `checked_day = today`.
+`end_timeout`/`_lift` → `_release`: each device in the groups goes to the rules' last
+word for that switch (`reset.last_words`), only if that word is `allowed`.
+
+**Days off, earned (2026-11-16, same day):** `Timeouts.credit(tid, days, why, what="")`
+moves `until` back by `days` as Warden's own change — history entry `{by: "warden",
+change: -days, why, credit: true}`, audit `timeout.credit` ("1 day off — Luke's extra
+page (97% read back); YouTube back Friday 20 November for Luke", `ref` = `what`, e.g.
+`page:12`). Negative `days` gives a day back (audit `timeout.change`, still `credit:
+true`). Down to today or before → `end_timeout(tid, "warden", why)`. The views carry
+`credited` (net days off, from the `credit` entries) beside `extended` (the evenings'
+additions, which exclude them). What earns a credit is decided elsewhere: today, the
+handwriting extra page (below).
+
+| Method | Path | Does | Response | Non-200 |
+|---|---|---|---|---|
+| GET | `/api/timeouts` | In force (with `reason`, `actor`, `history`), the recently ended, settings, `today_done`. | `{timeouts[], ended[], config: {work_rule, extend_at, extend_days, default_days}, today_done}` | **401** not a parent (`_ADMIN_READ_EXACT`) |
+| POST | `/api/timeouts` | `{subject, service, days (1–365, default 5), reason}` | the listing + `started: id` | **400** already one for that pair / unknown / no group; **422** |
+| POST | `/api/timeouts/{id}/change` | `{days: ±n, why}` — to today or before ends it | the listing | **404** ended or unknown, **400** |
+| POST | `/api/timeouts/{id}/end` | `{why}` — now; switches back to the rules' last word | the listing | **404** |
+
+Everyone's views (no `reason`, no `history`): `/api/state` and the WS `state` frame carry
+`timeouts: [{id, subject, subject_name, service, service_name, groups, started_at, days,
+until, days_left, extended, credited, today_done, checked_today, extend_at, extend_days}]`;
+`/api/practice/today` carries the same for its subject as `timeouts`. Audit actions:
+`timeout.start | change | end | extend | kept | credit`. Config: `timeouts:` in warden.yaml.
 
 ### Attempts — `api/routes_attempts.py`
 
@@ -356,13 +426,136 @@ row keeps `task` (the passage's number and question) and `answer_mark`
 page_problem`. `today` in `/api/practice/today` also carries `due, up_to_date,
 every_days, next_due, last_counted`.
 
+**Spot the back-to-front numbers** (2026-11-28; `practice.py`). `GET /api/practice/next`
+now returns `kind: write | mirror`; they alternate on the parity of today's `right`
+(`PracticeService.next_kind`). A mirror task is issued as `{task_id, kind, cells: N,
+seconds}` only. `POST /api/practice/mirror/start {task_id}` (once per task; 409 after)
+→ `{cells: [strokes…], seconds}` — each cell the glyph's strokes in a unit box, already
+flipped when reversed (`glyph_shown`) — and starts the server's clock. `POST
+/api/practice/mirror/tap {task_id, cell | null}` → `{done: false, right: true, found}`
+while there are more, else `{done: true, passed, why: "" | wrong | time, reversed: [i],
+found: [i], tapped, digits, seconds, allowed, stats}`; `cell: null` is the page reporting
+time up; a tap later than `seconds + MIRROR_GRACE` (0.75s) is `time`. Both are in
+`_PUBLIC_WRITE`. Rounds are rows of `practice_attempts` with `kind='mirror'`, `digits` =
+the cells `[{digit, mirrored, found, tapped}]`; `practice_day` counts them in
+`tried`/`right`, leaves them out of the per-digit tallies, and adds `written` and
+`spotted` (`{tried, right}` each). Audit action `practice.mirror`.
+
+**The day's challenge** (2026-11-28; `warden/challenge.py`). The Atom adapter fetches
+`/ms_learning/students/{sid}/score?hierarchyLevel=ATOM` on each live run and returns it
+as `CollectResult.extras["topics:<subject>"]`, which the registry stores as kv
+`extra:atom:topics:<subject>` = `{at, topics: [{subject, topic, subtopic, atom, score
+0-100, mastery, at}]}` — never in `state:atom`, so no rule sees or wakes on it. With
+`handwriting.challenge.enabled`, a new exercise gets `challenge` (and `compounds: []`)
+unless it is the compound words' turn: `challenge_turns()` = `challenge.pool()` (the
+weakest `areas` kinds by `score_of`, the mean of the Atom topics a kind follows) in
+`turn_order()` (least recently given first, from the last 21 days' sets), then every
+other kind as a fall-back, code-made ones last. `challenge.build()` makes it; model kinds
+go through `compiler.complete_json` (purpose `handwriting:challenge`) and `_check_*`.
+A challenge is `{kind, mech: tap | choice | order, label, prompt, total, passage, by}` +
+`targets`/`lenient`/`clues` (tap), `questions: [{q, options, answer, why}]` (choice) or
+`words`/`answer`/`sentence` (order). `stage` is now mistakes → `compounds` **or**
+`challenge` → done; checks go in `challenge_checks`. `POST /api/practice/spot` with
+`stage: "challenge"` takes `marked` as tapped word indexes (tap), one option index per
+question, -1 for none (choice), or the jumbled words' indexes in his order (order);
+`result.found` is the number right — for `order`, the length of the correct prefix;
+`refused: none | too_many | short`. The strip's spot view adds `challenge`
+(`challenge.public()` while he's on it, plus `wrong: [q…]` once earned;
+`{kind, label}` before; `challenge.reveal()` with `answers` when done),
+`challenge_total`, `challenge_checks`; `shown` is `[]` for a kind with `passage: false`.
+Parents: `/api/handwriting/pages` adds `challenge` (`challenge_info`: `kinds` with
+`score`, `in_rotation`, `last`, `topics`; `next`; `weakest`; `atom_at`), each `spot` set's
+`challenge {kind, label, total, by, answers, checks}`, and `challenge` beside
+`mistakes`/`compounds` in `spot_attempts`.
+
+**Neatness** (2026-11-28; `handwriting.PageGrader`, `grade_of`). With
+`handwriting.quality.enabled`, `read_page` makes `quality.reads` more vision calls
+(purpose `handwriting:grade-page`), each returning `lines, size, spacing, formation,
+tidiness` 0-4. `grade_of` → `{score 0-1, criteria, weakest, tip, used}`; the page row
+gets `quality` (the score) and `grading` (`{reads: [raw…], …grade, minimum, at}`).
+`assess(..., grade=)` returns status `untidy` when `quality.decides` and `score <
+minimum` — after the date checks. No usable read → no grade → the page counts, detail
+"neatness not judged". Signal `handwriting.<subject>.neatness_today` (number, best of
+the day's counted pages). `today.handwriting.neatness` = `{need, decides, last: {page_id,
+score, counted, criteria, weakest, tip}}`; `/api/handwriting/pages` adds `quality`
+(`{enabled, decides, minimum, reads, history: [{id, day, score, status, criteria}]}`).
+
+**Spot the mistakes** (2026-11-08, every day; `warden/proofread.py`). The day's record is
+kv `handwriting:spot:<subject>:<YYYY-MM-DD>` = `{day, sets: [exercise…]}`, the last set
+being the one on his strip. An exercise is a correct passage record plus `text` (right),
+`shown` (the words with mistakes in, same count), `mistakes` (`i`, `at` — the word
+indexes that count as finding it — `kind`, `type: capital|punctuation`, `wrong`, `right`,
+`why`), `sentences`, `from: passage|extra`, `k`, `checks: [{at, marked, found, extra}]`,
+`mistakes_at`, then `compounds: [{word, parts, at, i}]` and `compound_checks`, and
+`done_at` once both steps are done (`stage`: mistakes → compounds → done; the
+compound step judges against the right text, CLEAR/LOOSE words never counted against
+him). Mistake kinds: start, name, extra_capital, full_stop, question_mark, end,
+apostrophe, list_comma; `GROUPS` order capital → apostrophe → comma → full stop, one each
+first. The writer also returns `names`, `lists`, `compounds` (checked in code;
+`spot_gaps` sends a passage back once if it lacks an apostrophe word, a list comma or two
+compound words). The first set of a writing day is the day's passage (`from: passage`); a day
+off's, and every "another passage", is `extra` (model-written up to `spot.new_per_day` a
+day, else `passages.txt`). Public writes (`_PUBLIC_WRITE`):
+`POST /api/practice/spot {marked: [int], day, k, stage}` → the strip's spot view + `result
+{found, total, extra, done, refused: "" | none | too_many, stage}` (409 for a stale
+`day`/`k`/`stage`),
+and `POST /api/practice/spot/new`. `today.handwriting.spot` carries `shown, total,
+stage, checks, last, marked, hint, sets, sets_done`, `clue_at` (how many the last check
+must have found to earn a clue: half, rounded up — `proofread.clue_at`), `missing` (the
+kinds still to find, only after a check that found at least `clue_at` but not all — never
+sent before he checks; `hint` is gated the same way), and only once done
+`text, fixes, question`; until then `today.handwriting.passage`/`question` are empty,
+since they would be the answers. A scanned page's `passage`/`task` are the strip's
+current set. Signals: `handwriting.<subject>.mistakes_spotted_today` (bool, the gate)
+and `.passages_spotted_today` (number). Parents: `/api/handwriting/pages` adds `spot`
+(every set, its mistakes and checks, each check flagged `repeat` when its marks are the
+previous check's) and `spot_attempts` (the same `days` as the pages, newest first:
+`[{day, done, passages: [{k, from, by, title, status, made_at, done_at, mistakes,
+compounds}]}]`, `status` = done | going | left | skipped | unfinished | untried; each step
+is `proofread.attempts` = `{total, tries, repeats, first: {found, extra} | null, best,
+finished, clue, seconds}`, and `compounds` is null for a passage with none). A try is a
+check whose marks differ from the one before; same marks again is a repeat.
+The writer's question takes turns by sequence number: `QUESTION_KINDS = find | meaning |
+opposite`, stored on the passage as `ask`; `check_written` also rejects a question that
+contains its own answer.
+
+**Extra credit — the A4 page for a day off a timeout** (2026-11-16; `handwriting.extra`
+in warden.yaml: `enabled, words 200, legibility 0.95, days_off 1, per_day 1`). While a
+timeout stands for the subject (`Timeouts.standing()`), `ensure_extra()` writes one
+longer passage with `PassageWriter.write(…, question="", brief=…)` (audit
+`handwriting.passage` "extra passage #n"; fallback: list passages run together) and keeps
+it in kv `handwriting:extra:<subject>:<n>`, `n` = `len(db.handwriting_credits(subject))`
+— the extra pages that have earned a day so far — so a page that falls short meets the
+same passage and one that earns it brings the next (`_write_ahead_extra`). Each page row
+now carries `kind` (`page | extra`) and `credit` (the timeout id(s) it earned a day off,
+comma-joined, else NULL); `_record` stores the extra passage on offer in `task.extra`
+(`{n, text, words, by, title}`). `assess(…, extra=task.extra)` decides `kind` from the
+writing alone — `which_passage()`: nearer the extra passage by `similarity` (and at least
+`EXTRA_LEAST` 0.15) than the daily one — and measures an extra page's `legibility`
+against ITS text; its `answer_mark` is None. `coverage()` (copy-mode legibility, every
+page) now counts a word spelt nearly right (`_close`) as read back: legibility, not
+spelling. After every decision (`read_page`, `decide`, `redecide_today`),
+`_settle_credit(page_id)`: an extra page `accepted` with `legibility ≥ extra.legibility`,
+or accepted by a parent, that has no `credit` → `Timeouts.credit(t.id, days_off, why,
+what="page:<id>")` for every standing timeout of his, unless `per_day` pages have already
+earned today (then the page just counts); an extra page no longer accepted that has a
+`credit` → `credit(tid, -days_off, …)` gives the day back. An extra page is a page: it
+counts for `page_done_today` too. Views: `today.handwriting.extra` = `{offered, need,
+days_off, per_day, today: {pages, earned, last: {page_id, status, legibility, words,
+earned, problem} | null}` + when offered `passage, words, number, for: [{service,
+until}]`}; parents' `/api/handwriting/pages` adds `extra: {enabled, offered, words_asked,
+need, days_off, per_day, number, text, words, by, title, why, earned, earned_today}` and
+each page's `kind`/`credit`. Audit on the page: "extra page counted · 201 words · 97% read
+back · a day off" / "… no day off — 95% needed" / "… no day off — today's 1 already
+earned".
+
 **Parents only** for every `/api/handwriting/pages…` route, reads included
 (`_ADMIN_READ_PREFIX`): they carry the scans and transcripts. `POST /api/handwriting/poll` is
 also open to a kid account (`_KID_RUN`): "I've scanned it — look now".
 
 | Method | Path | Does | Body | Response | Non-200 |
 |---|---|---|---|---|---|
-| GET | `/api/handwriting/pages` | The watcher's status, the passage he's on (with its answer), and every page from the last `days` days, newest first, with the model's reading. | `?days=` (≤120, default 14) | `{status: {inbox, inbox_error, poll_seconds, last_poll, reader, min_words, task}, today, passage: {number, by, words, target?, title, text, question, answer, answer_words, why?} \| null, pages: [{id, day, seen_at, file, status, problem, detail, decided_by, reading, words, legibility, pages, image, task, answer_mark, …}]}` | **401** not a parent |
+| GET | `/api/handwriting/pages` | The watcher's status, the passage he's on (with its answer), the extra passage and its terms, and every page from the last `days` days, newest first, with the model's reading. | `?days=` (≤120, default 14) | `{status: {inbox, inbox_error, poll_seconds, last_poll, reader, min_words, task}, today, passage: {number, by, words, target?, title, text, question, answer, answer_words, why?} \| null, extra: {…}, pages: [{id, day, seen_at, file, status, problem, detail, decided_by, reading, words, legibility, pages, image, task, answer_mark, kind, credit, …}]}` | **401** not a parent |
 | GET | `/api/handwriting/pages/{id}/image` | The stored scan (first page, greyscale JPEG at reading size). | — | `image/jpeg` | **404** none stored |
 | POST | `/api/handwriting/pages/{id}/accept` | A parent counts the page, whatever Warden made of it. Republishes the signals. | `{note?}` | the page | **404** |
 | POST | `/api/handwriting/pages/{id}/reject` | A parent says it doesn't count; `note` becomes the problem Luke sees. | `{note?}` | the page | **404** |
@@ -1780,8 +1973,8 @@ for a source); everything else is a list. The models are pydantic v2 with the de
 | `managed_services` | list | Services on those hosts Warden can start/stop |
 | `unmanaged` | list of names | AdGuard clients Warden never writes, whatever their tags (the Shield) |
 | `network` | map | The device watch: `leases_host` (a `hosts:` entry, pfSense), `poll_seconds`, `silent_hours`, `generic_hostnames` |
-| `practice` | map | The Numbers page's day: `daily_target` (numbers right) → `practice.<subject>.numbers_done_today`; `check_refresh` (sources "check now" re-collects) and `check_cooldown_seconds` |
-| `handwriting` | map | The scanned page: `subject`, `inbox` (+ share creds env names), `every_days`, `writing_decides` (code default true; false here), `question_decides` (default false), `date_within_lines`, `min_words`, `repeat_similarity`, `task: {kind, passages, passages_file, copy_share, copy_match, writer (file\|model), start_day, start_words, grow_words, question}` |
+| `practice` | map | The Numbers page's day: `daily_target` (numbers right) → `practice.<subject>.numbers_done_today`; `check_refresh` (sources "check now" re-collects) and `check_cooldown_seconds`; `mirror: {enabled, seconds, min_cells, max_cells, max_reversed}` — the grid of back-to-front digits that takes turns with writing |
+| `handwriting` | map | The scanned page: `subject`, `inbox` (+ share creds env names), `every_days`, `writing_decides` (code default true; false here), `question_decides` (default false), `date_within_lines`, `min_words`, `repeat_similarity`, `task: {kind, passages, passages_file, copy_share, copy_match, writer (file\|model), start_day, start_words, grow_words, question}`; `challenge: {enabled, areas, kinds}` (the rotating step after the mistakes; code default off); `quality: {enabled, decides, minimum, reads}` (the neatness bar; code default off) |
 | `querylog` | map | The Attempts collector: what it watches and for how long (below) |
 
 #### `querylog`

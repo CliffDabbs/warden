@@ -74,11 +74,19 @@ def build_app() -> FastAPI:
     from .handwriting import HandwritingService
     from .checknow import CheckNow
     from .querylog import QueryLogCollector
+    from .timeouts import Timeouts
 
     ctx.adguard = build_adguard(settings, config)
     # devices under a live override are exempt from group writes; the service asks
     # the DB on every write so an override taken seconds ago is already in force.
     ctx.adguard.exemptions = lambda: db.live_unblocks(utcnow().isoformat())
+    # A service taken away from a child for a run of days (warden/timeouts.py): its
+    # switches stay shut through every write, whoever asked, until the day it lifts.
+    ctx.timeouts = Timeouts(ctx)
+    ctx.adguard.banned = ctx.timeouts.banned
+    # …except on the one device a parent has opened it in spite of the timeout, for
+    # a while (a device unblock with `despite`): the hold spares exactly that device.
+    ctx.adguard.spared = lambda: db.live_unblocks(utcnow().isoformat(), despite_only=True)
     ctx.unblocks = DeviceUnblocks(ctx)
     ctx.hosts = HostControl(ctx)
     ctx.compiler = RuleCompiler(settings, build_vocabulary(config))
@@ -113,6 +121,7 @@ def build_app() -> FastAPI:
         await ctx.engine.start()
         await ctx.registry.start()
         await ctx.unblocks.start()
+        await ctx.timeouts.start()
         await ctx.devicewatch.start()
         await ctx.practice.start()
         await ctx.handwriting.start()
@@ -123,6 +132,7 @@ def build_app() -> FastAPI:
         await ctx.handwriting.stop()
         await ctx.practice.stop()
         await ctx.devicewatch.stop()
+        await ctx.timeouts.stop()
         await ctx.unblocks.stop()
         await ctx.registry.stop()
         await ctx.engine.stop()
@@ -140,8 +150,9 @@ def build_app() -> FastAPI:
     from .api import (
         routes_state, routes_automations, routes_sources, routes_actions,
         routes_devices, routes_reminders, routes_practice, routes_attempts,
-        routes_handwriting, ws,
+        routes_handwriting, routes_timeouts, ws,
     )
+    app.include_router(routes_timeouts.router, prefix="/api")
     app.include_router(routes_state.router, prefix="/api")
     app.include_router(routes_automations.router, prefix="/api")
     app.include_router(routes_sources.router, prefix="/api")

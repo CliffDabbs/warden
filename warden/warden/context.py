@@ -67,6 +67,7 @@ class AppContext:
         self.practice: Any = None       # PracticeService (number handwriting page)
         self.handwriting: Any = None    # HandwritingService (the scanned writing page)
         self.querylog: Any = None       # QueryLogCollector (who tried which service)
+        self.timeouts: Any = None       # Timeouts (a service taken away for a run of days)
 
     # ── audit + change notification ──────────────────────────────────────────
     async def audit(self, actor: str, action: str, target: str = "",
@@ -112,13 +113,14 @@ class AppContext:
                                     "since": row.get("created_at", ""),
                                     "expires_at": row.get("expires_at", "")}
                      for (g, svc), row in self.db.active_pins(utcnow().isoformat()).items()}
-            from .api.routes_state import device_unblocks
+            from .api.routes_state import device_unblocks, timeouts_view
             await self.events.publish({
                 "type": "state",
                 "reason": reason,
                 "snapshot": snap.model_dump(mode="json"),
                 "holds": holds,
                 "unblocks": device_unblocks(self),
+                "timeouts": timeouts_view(self),
             })
         except Exception as e:  # never let a UI push break an action
             await self.events.publish({"type": "error", "detail": f"snapshot failed: {e}"})

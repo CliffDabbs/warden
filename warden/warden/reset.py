@@ -100,6 +100,8 @@ async def plan(ctx) -> dict[str, Any]:
     timers = dispatch.pending_quick_reverts() if dispatch is not None else []
     switches, devices = await last_words(ctx)
     snap_clients = {c.name: c for c in await ctx.adguard.list_clients()}
+    tmo = getattr(ctx, "timeouts", None)
+    banned = tmo.banned() if tmo is not None else {}
 
     changes: list[dict] = []
     unknown: list[dict] = []
@@ -110,6 +112,17 @@ async def plan(ctx) -> dict[str, Any]:
             continue
         blocked = set(cur.blocked_services)
         for svc in ctx.config.services_for_group(cc.group):
+            if svc.id in banned.get(cc.group, ()):   # a timeout's: not Reset's to open —
+                # but a door a parent opened through it (a device unblock made despite
+                # the timeout) is a manual control like any other, and goes: shut again
+                if svc.id not in blocked:
+                    t = tmo.holding(cc.group, svc.id)
+                    changes.append({"device": cc.name, "group": cc.group, "service": svc.id,
+                                    "from": ServiceState.allowed.value,
+                                    "to": ServiceState.blocked.value,
+                                    "by": f"{tmo._name(t.subject)}'s timeout" if t else "timeout",
+                                    "at": t.started_at if t else now})
+                continue
             w = word_for(cc.name, cc.group, svc.id, switches, devices)
             now_state = ServiceState.blocked if svc.id in blocked else ServiceState.allowed
             if w is None:

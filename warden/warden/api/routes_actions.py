@@ -213,6 +213,16 @@ async def run_quick_action(aid: str, request: Request) -> StateSnapshot:
         raise HTTPException(status_code=404, detail=f"no such quick action: {aid}")
 
     flips = _expand(ctx, action)
+    # a timeout's switches are left out, not opened — and named in the line below
+    tmo = getattr(ctx, "timeouts", None)
+    banned = tmo.banned() if tmo is not None else {}
+    kept: dict[str, set[str]] = {}
+    for g, s, st in flips:
+        if st is ServiceState.allowed and s in banned.get(g, ()):
+            kept.setdefault(g, set()).add(s)
+    flips = [(g, s, st) for g, s, st in flips if s not in kept.get(g, ())]
+    if not flips and kept:
+        raise HTTPException(status_code=409, detail=tmo.kept_note(kept))
     if not flips:
         raise HTTPException(status_code=400,
                             detail=f"quick action '{aid}' resolves to no valid switches")
@@ -254,6 +264,8 @@ async def run_quick_action(aid: str, request: Request) -> StateSnapshot:
                             f"failed: {e}", ok=False)
 
     detail = f"{action.label}: {', '.join(applied) if applied else 'nothing changed'}"
+    if kept:
+        detail += f" · {tmo.kept_note(kept)}"
     if action.revert_after_minutes and prior:
         ctx.dispatch.arm_quick_revert(aid, action.label, prior, action.revert_after_minutes)
         detail += f" (reverts in {action.revert_after_minutes}m)"
@@ -270,6 +282,11 @@ async def run_quick_action(aid: str, request: Request) -> StateSnapshot:
 async def action_service(body: ServiceBody, request: Request) -> StateSnapshot:
     ctx = request.app.state.ctx
     who = actor(request)
+    # a timeout's switch can't be opened by hand: say whose, and until when
+    tmo = getattr(ctx, "timeouts", None)
+    if (body.state is ServiceState.allowed and tmo is not None
+            and tmo.holding(body.group, body.service)):
+        raise HTTPException(status_code=409, detail=tmo.refusal(body.group, body.service))
     # pin FIRST: the WS push inside _mutate carries holds, so the badge appears
     # with the flip; a failed write unpins to avoid holding a switch that never moved
     _pin_flips(ctx, [(body.group, body.service, body.state)], who)
@@ -289,13 +306,19 @@ async def action_service(body: ServiceBody, request: Request) -> StateSnapshot:
 async def action_group(body: GroupBody, request: Request) -> StateSnapshot:
     ctx = request.app.state.ctx
     who = actor(request)
+    # a timeout's switches stay shut (the write layer sees to it); they aren't pinned
+    # "allowed" either, and the line says what was kept
+    tmo = getattr(ctx, "timeouts", None)
+    shut = (tmo.banned().get(body.group, set())
+            if tmo is not None and body.state is ServiceState.allowed else set())
     flips = [(body.group, svc.id, body.state)
-             for svc in ctx.config.services_for_group(body.group)]
+             for svc in ctx.config.services_for_group(body.group) if svc.id not in shut]
     _pin_flips(ctx, flips, who)
     try:
         await _mutate(
             ctx, who, "set_group", body.group,
-            f"{body.state.value} · held until the next scheduled reset",
+            f"{body.state.value} · held until the next scheduled reset"
+            + (f" · {tmo.kept_note({body.group: shut})}" if shut else ""),
             lambda: ctx.adguard.set_group(body.group, body.state),
         )
     except Exception:

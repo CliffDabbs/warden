@@ -68,6 +68,11 @@ class CollectResult(BaseModel):
     # evaluator to reason over (e.g. Atom: today's minutes, topics, assignments).
     # Stored latest-per-source by the registry; distinct from discrete signals.
     state: dict[str, Any] = Field(default_factory=dict)
+    # Reference data other parts of Warden read but the rules never judge on — Atom's
+    # score for every topic, say, which picks the day's English challenge. Kept out of
+    # `state` on purpose: that goes into every rule's prompt and wakes rules when it
+    # moves. Stored by the registry as kv `extra:<source>:<name>`, latest only.
+    extras: dict[str, Any] = Field(default_factory=dict)
     next_cursor: Optional[str] = None
     detail: str = ""
 

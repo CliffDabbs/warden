@@ -260,19 +260,27 @@ different line for it: *"You found it!"* rather than *"Yes!"*. The score strip s
 and the only write Warden accepts without an account. Nothing it records can move a
 switch by itself.
 
-### The day's three: Atom, numbers, a handwriting page
+### The day's four: Atom, numbers, the mistakes, a handwriting page
 
-Screens wait for **all three** of Luke's daily pieces of work:
+Screens wait for **all four** of Luke's daily pieces of work:
 
 1. **Atom**: on track for the week (the existing rule's judgement).
-2. **Numbers**: five written correctly today on this page (`practice.daily_target` in
-   `config/warden.yaml`), corrections included.
-3. **A handwriting page, every other day**: the day's passage copied out by hand, **with
-   today's date at the top**, scanned on the scanner (see
-   [2d](#2d-the-handwriting-page--scanned)). A page that counts today covers tomorrow too.
+2. **Numbers**: five right today on this page (`practice.daily_target` in
+   `config/warden.yaml`), corrections included. Since 28 Nov 2026 they take turns
+   between **writing** a number and **spotting the back-to-front ones** in a grid (see
+   [below](#spot-the-back-to-front-numbers)): write, spot, write, spot, write.
+3. **Spot the mistakes, every day** (since 9 Nov 2026): find the capital-letter and
+   punctuation mistakes Warden has put into a passage, by tapping the words — and then
+   **the day's English challenge**, a different kind each day (see
+   [Spot the mistakes](#spot-the-mistakes--every-day) and
+   [The day's challenge](#the-days-challenge--what-atom-says-he-finds-hard)).
+4. **A handwriting page, every other day**: the day's passage copied out by hand, **with
+   today's date at the top**, scanned on the scanner — and, since 28 Nov 2026, **written
+   neatly enough** (see [2d](#2d-the-handwriting-page--scanned) and
+   [Neatness](#neatness--a-minimum-bar)). A page that counts today covers tomorrow too.
 
-The top of the Numbers and writing tab shows the three as a strip, e.g. `Atom ✓ · Numbers 3 of 5 ·
-Writing page: I can't see a date at the top`. That strip is the only place Luke finds out
+The top of the Numbers and writing tab shows the four as a strip, e.g. `Atom ✓ · Numbers 3 of 5 ·
+Mistakes 2 of 3 found · Writing page: I can't see a date at the top`. That strip is the only place Luke finds out
 why a scanned page didn't count, because the scanner itself says nothing. It is a guide, not the decision:
 whether screens come on is the rule's call, and the rule judges Atom on the week's pace.
 
@@ -314,13 +322,17 @@ nothing is metered by the hour. The rule reads one bool for them:
 | `practice.luke.reversals_today` | Digits written back to front today (still counted after he fixes them) |
 
 The rule that uses them is seed-3 in the Rules tab ("Screens follow Luke's daily work").
-Its condition names all three: on track with Atom, `numbers_done_today`, and
-`handwriting.luke.up_to_date`. Its trigger asks it to also look as soon as either of
-those two changes. Rules only wake on signals they watch, so without that line
+Its condition names all four: on track with Atom, `numbers_done_today`,
+`handwriting.luke.mistakes_spotted_today` and `handwriting.luke.up_to_date`. Its trigger
+asks it to also look as soon as any of those three changes. Rules only wake on signals they watch, so without that line
 screens would wait for the next hourly look.
 
 These count **numbers, not checks**: a number he got wrong and then corrected is one
 number tried and one number right, not two of each. They reset at local midnight.
+
+A **timeout** (a service taken away for a run of days — see [Timeouts](#2f-timeouts--one-service-taken-away-the-work-still-expected))
+sits on top of all this: seed-3 still switches the rest on when the work is done, the
+timed-out service stays off, and a day without the work makes the timeout a day longer.
 
 ### Why it said that — the audit
 
@@ -349,7 +361,157 @@ than the margin, and the fixtures in `scripts/fixtures/real_digits.json` are how
 corrected — a real drawing, labelled by a human, added to the regression so it can never
 come back.
 
+### Spot the back-to-front numbers
+
+Added 28 Nov 2026, because the writing had worked: he was getting nearly every number
+right. Writing a 5 the right way round and *seeing* that a 5 is the wrong way round are
+two halves of one skill, so every other number is now the second half.
+
+He is told how many numbers are coming and how long he has, and presses **Go**. A grid of
+**10 to 20 digits** appears, **one, two or three of them back to front**, with a bar
+draining across the top: **5 seconds** to tap every reversed one.
+
+- A right tap goes green and he keeps looking — he isn't told how many are left.
+- Finding the last one ends the round: it **counts as one of the day's five**.
+- Tapping one that was the right way round, or running out of time, ends it too. The
+  ones that *were* back to front are then marked so he can look at them, and **Try
+  again** gives him a new grid. It doesn't count, and the next one is another grid — he
+  can't skip back to writing.
+
+Three in four of the reversed digits are a 2, 3, 5 or 7, and the rest of the grid leans the
+same way, so a reversed 5 usually has a right-way-round 5 near it. 0 and 8 can fill a cell
+but are never the answer. The grid is sent to his browser only when he presses Go, and as
+shapes that are already flipped — there is nothing on the page that says which ones are
+reversed until the round is over. The server keeps the clock.
+
+The score at the top right tells the two apart: *"5 right today · 3 written, 2 spotted"*.
+Every round is in the Activity feed (`practice.mirror`): what was shown, what he found, how
+long it took. To change it: `practice.mirror` in `config/warden.yaml` — `seconds`,
+`min_cells`, `max_cells`, `max_reversed`, or `enabled: false` to go back to writing only.
+
+### Spot the mistakes — every day
+
+Asked for on 8 Nov 2026, as part of working towards the **Kent Test** (the 11+ he sits
+at the start of Year 6), whose English includes finding punctuation and capital-letter
+mistakes. Every day the strip shows a passage with **mistakes put into it — one of each
+it can carry of: a capital letter, an apostrophe, a comma in a list, a full stop** (four
+in all, `handwriting.spot.mistakes`; apostrophes and list commas were asked for once he'd
+done a few). He is told only **how many** there are ("There are 4 mistakes to find"),
+never what kinds, taps each word he thinks is wrong, and presses **Check**. A check that
+finds **at least half** of them but not all earns a clue: the kinds still to find ("Still
+to find: an apostrophe and a comma in a list"). Under half, there is no clue, just "Find 2
+and you'll get a clue". He had worked out that four random taps bought the whole list.
+**Then he finds the compound words** in the passage — two
+whole words joined into one, sand + castle — the same way (asked for the same evening;
+verbal reasoning is full of them). Both steps are the day's tick.
+
+* **On a writing day** it is the passage he then copies. Until he has found the
+  mistakes he only ever sees it with them in; once he has, he sees each fix and why
+  ("“monday” → “Monday” — days and months start with a capital letter"), then the
+  passage the right way round, fixed words highlighted, to copy out with its question.
+* **On a day off** it is a passage just for spotting, so this is daily while the page
+  stays every other day. Copying it is offered but not asked for.
+* **Check** says how many he found and how many of the words he marked are fine — never
+  which, or he could tap every word once and read off the answers. Marking far more words
+  than there are mistakes isn't counted as a check. After three checks
+  (`spot.hint_after`), the sentence still holding one is shaded yellow, so he can't get
+  stuck behind the gate. That clue also needs at least half found in the latest check, so
+  random checks don't buy it. If he's truly stuck below half, **Another passage** swaps it.
+* **Another passage** gives him a new one, with new mistakes, whenever he likes — to do
+  more, or to swap one he's stuck on. Any passage finished is the day's tick, and more
+  never undoes it. The first ten a day (`spot.new_per_day`) are written by the model,
+  the rest come from `passages.txt`, so pressing it all afternoon costs nothing. A page
+  he scans is checked against whichever passage his strip is showing.
+
+**Where the mistakes come from.** The model writes the passage correctly and Warden puts
+the mistakes in, in code (`warden/proofread.py`), from a short list of edits that are
+mistakes by construction: a sentence starting with a small letter; a name, day, month or
+"I" with a small letter; a capital in the middle of a sentence; the full stop between two
+sentences left out; a question ending in a full stop; a missing apostrophe ("didnt",
+"theyre", "the dogs bone" — never one that leaves a real word, like we're → were); a
+comma left out of a list ("a sword a shield and a helmet" — never the comma before "and",
+which is right either way). Each changes one word, two are never next to each other, and
+words whose capital is a matter of style ("Mum", "the Earth") are never touched. Leaving
+out the last full stop is a last resort, or he'd learn to check the last word and stop.
+
+The writer is required to put an apostrophe word, a list with commas and two or three
+compound words in every passage, and says which words are its names, lists and compound
+words — code can't tell "Mia went…" from "They went…", or a list from "On Saturday, Mia
+and Tom…". A passage without them is sent back once. Each fix he's shown says why, both
+reasons where there are two ("“Mia” starts the sentence, and it's a name"), what an
+apostrophe is short for ("“didn't” is short for “did not”") and the whole list a comma
+belongs in. Compound words are shown split ("sunlight = sun + light"); tapping one some
+would call compound (inside, into, himself) is never counted against him.
+
+**For a parent**, the Numbers tab shows each of today's passages with its mistakes
+marked and how every check went (a run of presses with the same words marked is shown
+once, "2/4 ×13"). Under it, **his attempts for the fortnight**: a row per passage, each
+day's newest first, with
+
+* **Mistakes** and **Compound words**: how many *tries* each step took — a try is a press
+  of Check with different words marked; pressing it again with nothing changed is a
+  *repeat*, counted separately — how the first try went ("first 1/4, +2 fine": one found,
+  two fine words marked), whether he had a clue, and how long it took from his first check.
+  An unfinished step shows the most he found in one check ("best 2/4").
+* **How it ended**: done, still going (today's), left for another (tried, then "Another
+  passage"), skipped without a try, not finished (an earlier day's), or not tried.
+
+Above the table: how many he finished, skipped and gave up on, and the average tries the
+finished ones took. Each passage set and each one finished is a `handwriting.spot` line in
+the Activity feed ("found all 4 mistakes in 5 tries (first try: 1 of 4), plus 12 presses
+of Check with nothing changed, with a clue").
+
+| Signal | |
+| --- | --- |
+| `handwriting.luke.mistakes_spotted_today` | **The gate**: he found every mistake in a passage today, then every compound word in it |
+| `handwriting.luke.passages_spotted_today` | How many passages he has done that for today |
+
+### Working towards the Kent Test
+
+Since 8 Nov 2026 the writing is aimed at the Kent Test's English and verbal reasoning:
+reading comprehension, spelling, punctuation and grammar, and vocabulary. Besides the
+daily mistakes, the passages vary between a little story, some true facts and a
+description; each has two or three ambitious words he can work out from the sentence
+(the kind verbal reasoning asks the meaning or opposite of); and the punctuation is
+deliberately varied. The question under the passage takes turns: **find something in
+the passage**, **"find and copy one word that means…"**, and **"…the opposite of…"**.
+All three are answered with a word from the passage, so Warden can still mark them.
+
 ---
+
+### The day's challenge — what Atom says he finds hard
+
+Until 28 Nov 2026 the step after the mistakes was always "find the compound words", and
+he got good at it. It is now **a different kind of challenge each day**, and which kinds
+is read off **Atom**: on every run Warden fetches Atom's own score for each topic it
+teaches him, each kind of challenge below follows a few of those topics, and his
+**weakest six** (`handwriting.challenge.areas`) take turns — whichever he has gone longest
+without is next. "Another passage" brings another *kind* too.
+
+| Challenge | He… | Follows these Atom topics |
+|---|---|---|
+| Reading comprehension | answers three multiple-choice questions on the passage — one to find, one to work out, one on a word's meaning | Fiction, Non-Fiction |
+| Shuffled sentences | is given a sentence from the passage with its words jumbled, and taps them back into order | Shuffled Sentences, Rearrange Words, Jumbled Sentences |
+| Synonyms | finds the words in the passage that mean the same as two or three clues | Antonyms and Synonyms, Synonyms |
+| Antonyms | finds the words that mean the opposite | Antonyms and Synonyms, Antonyms |
+| Pronouns | taps every pronoun in the passage | Pronouns, Subjects and Objects |
+| Odd one out | picks the word that doesn't belong, three times | Odd Ones Out, Spot the Connection |
+| Letter sequences | says which letter comes next, three times | Letter Sequences |
+| Compound words | as before | Compound Words, Join the Words |
+
+It works like the mistakes: the server knows the answers and says only **how many** he got
+right; a clue (the question that's still wrong shaded yellow, or the sentence still holding
+a word) comes only after a few checks, and only for a check that got at least half. For a
+shuffled sentence he is told how many words are right *from the start* — "the first 3 words
+are in the right place" — which is something to build on. Once it's done he sees every
+answer with its why, and then the passage to copy.
+
+On the Numbers tab, signed in, the card **"English challenge"** shows the rotation, each
+kind's Atom score and the topics behind it, what's next, and his weakest Atom topics; the
+attempts table's **Then** column shows how each one went. The comprehension, synonym,
+antonym and odd-one-out questions are written by the model and checked in code before
+they are used (an answer that isn't in the passage, a question with no right option, is
+thrown out and the next kind is tried); the other kinds are made by code alone.
 
 ## 2d. The handwriting page — scanned
 
@@ -389,7 +551,9 @@ These decide **only with `writing_decides: true`** (otherwise they're the parent
 
 "Today" is the day **Warden first saw the file**, not the file's timestamp, because a
 scanner's clock is whatever someone last set it to. Rescanning is fine; any one page
-that counts is enough for the day.
+that counts is enough for the day. While a timeout stands there is also the **extra
+page** — an A4 side for a day off it, told apart from the daily page by its passage
+(see §2f, "Days off for extra credit"); it counts as the day's page as well.
 
 **Every other day** (`every_days: 2`). The gate is `handwriting.luke.up_to_date`: true on a
 day a page counted, **and on the day after**. So Monday's page covers Tuesday, and he is
@@ -436,6 +600,42 @@ read with confidence, and legibility is the share it could read. It shows on eac
 as `handwriting.luke.legibility_today`. It is a model's reading of a seven-year-old's
 hand, so read it as a trend, not a mark. In copy mode (the current setting) it is instead
 the share of the passage Warden could read back from his page, a firmer measure.
+
+### Neatness — a minimum bar
+
+Since 28 Nov 2026 the page is also marked on **how it is written**. A second look at the
+same scan gives five things a mark from 0 to 4 each:
+
+| | 4 looks like | 0 looks like |
+|---|---|---|
+| **Straight lines** | every line level and evenly spaced | writing wandering over the page |
+| **Letter size** | steady; tall letters clearly taller than small ones | no consistency |
+| **Word spacing** | every word clear of the next | one unbroken string |
+| **Letter shapes** | nearly every letter well formed, no capitals mid-word | unreadable |
+| **Tidiness** | no crossings-out, or one neat one | more mess than writing |
+
+That is a score **out of 20**. The page is read twice and the two averaged, because a
+model's eye wobbles by about a point. **A page under 10 out of 20 doesn't count**
+(`handwriting.quality.minimum: 0.5`): his strip tells him the score, the bar, and the *one*
+thing to work on — always the same words for the same weakness, e.g. *"Keep each line of
+writing straight and level across the page — lined paper, or a ruler under the line
+you're writing, helps"* — and to write it out again. A page that counts shows its score
+too, with what to work on next time.
+
+**Where the bar came from.** His first twenty pages (19 Oct – 27 Nov) were scored with this
+rubric, twice each: they ran from **7 to 12.5 out of 20**, with **10 in the middle**, and
+no trend up or down over the six weeks. Every page scored 2/4 for word spacing and letter
+shapes; what moves his score is **straight lines** (1–2 — he writes on plain paper and the
+lines climb), **letter size** (1–2) and **tidiness** (1–4, the scribbled-out pages lowest).
+So 10 means "at least as neat as your usual page": about four in ten of the pages so far
+would not have counted. `0.45` (9 out of 20) would have failed only his scruffiest;
+raise it as he improves. **Lined paper would lift "straight lines" at once.**
+
+It is a soft measurement — a model judging a seven-year-old's hand — so: your **Count it**
+always wins; a page Warden couldn't grade (the call failed) counts on its date and says
+so; the wrong date is still said first, since that is the quick fix. Signed in, each page
+shows its neatness, and the **Neatness** card shows the bar and every graded page's score.
+`decides: false` keeps the marking and stops it deciding anything.
 
 ### When Warden can't decide, you do
 
@@ -589,6 +789,87 @@ household's choice): listed, not blocked.
 * AdGuard clients that exist but aren't in a group (the Quest, Cliff's devices, the
   catch-all) are under "Known to AdGuard, not managed", with the same **kids** / **tv**
   buttons — which give the existing client the group's tag.
+
+## 2f. Timeouts — one service taken away, the work still expected
+
+Since 16 Nov 2026. Luke, warned, lost YouTube for five days — and the house rule that
+screens follow his daily work had to carry on underneath, or the punishment would have
+taken the point of the work away with it. So a **timeout** is two things at once:
+
+* **One service, for one child, for so many days — and nothing switches it on.** Not
+  seed-3 switching everything back on when the work is done, not the 9:15pm streaming
+  rule, not a switch flipped on the Dashboard, not a quick action, not a device unblock,
+  not Reset. The switch reads *blocked* with a ⛔ **timeout · Luke** badge, its toggle
+  won't move, and anything that tried to open it says so in Activity ("youtube kept
+  blocked — Luke's timeout until Sat 21 Nov"). It holds in every group that has the
+  service — the kids' devices and the TVs — because he uses both.
+* **Every evening, a day without the work adds a day.** At 8pm (`timeouts.extend_at`)
+  Warden asks whether today's work was done. "Done" is seed-3's own verdict that day —
+  the same judgement that would have switched his screens on — so there is one
+  definition of the day's work, not two. If seed-3 never judged him done, the timeout
+  grows by a day (`extend_days`) and Activity gets a red `timeout.extend` line saying so;
+  if it did, a `timeout.kept` line says no day was added. Once a day, at most. A timeout
+  started after 8pm isn't judged that night.
+
+**Starting one** — Dashboard, the **Timeouts** box (parents): who, which service, how
+many days (five offered), and a reason only parents see. Five days from Monday 16th means
+back on **Saturday 21st**: it stands on the 16th to the 20th and lifts at midnight, when
+everything is off anyway; the first rule that opens the switch after that simply isn't
+refused any more. **+1 day / −1 day** move the end; **End now** lifts it at once and puts
+the switch back to whatever the rules last said (as Reset would). Taking it down to today
+or earlier ends it. Every change — a parent's or the evening's — is in the record under
+"What changed, and why", and in Activity.
+
+**What Luke sees** — at the top of the Numbers page, before the four: "YouTube is off
+until Saturday 21 November · 5 days to go", then what tonight does: *Do today's work, or
+tonight adds another day* / *Today's work is done — nothing gets added tonight* / *Today's
+work wasn't done, so a day was added*, how many days have been added so far, and how
+many taken off for extra pages. Never the reason: that is a conversation, not a banner.
+
+**Days off for extra credit** (since 16 Nov 2026, the same day). While a timeout stands,
+Luke's strip also offers an **extra page**: a longer passage, about a side of A4 (200
+words — `handwriting.extra.words`), in a dashed amber box under the day's four. He copies
+it out with the date at the top and scans it like any other page; Warden tells an extra
+page from the daily one by which passage the writing matches, so there is nothing to
+press. If Warden can read back **95%** of it (`extra.legibility`) the page takes **a day
+off** every timeout he has — at once, with a `timeout.credit` line in Activity ("1 day off
+— Luke's extra page (97% read back); YouTube back Friday 20 November for Luke") and a
+line in the timeout's record. "Read back" means Warden recognised the word, spelling
+forgiven: *beetels* for *beetles* counts, a word left out or unreadable doesn't. It is a
+legibility bar, not a spelling test — spelling is what Spotting is for. (This forgiving
+measure is now the "% of the passage read back" on every copied page, so the number
+Luke is judged on is the number you see.) One extra page a day can earn it (`per_day`);
+a second perfect page the same day counts as a page and is told so. A page that falls
+short still counts as the day's page, and the strip says how far off it was — "Warden
+could read 91% of it — 95% is needed. Have another go at the same passage" — and the
+same passage stays up until one earns the day; then the next is written. A day without
+the work still adds a day that evening, so the two run side by side: an extra page is
+worth a day, a day without the work costs one. There is no "banking" — with no timeout
+there is no extra page on offer.
+
+**Your say** — on the Numbers tab, an extra page is badged **Extra page**, and **a day
+off** when it earned one; the passage it was judged against is the extra one. **Count
+it** on an extra page Warden marked short gives the day on your say-so; **Doesn't
+count** on one that had earned a day gives the day back (both in Activity, naming you).
+The tab also shows the extra passage on offer, its number and the tally of days earned.
+Settings: `handwriting.extra` in `config/warden.yaml` — `enabled`, `words` (200),
+`legibility` (0.95), `days_off` (1), `per_day` (1).
+
+**Opening it for yourself** — the timeout is Luke's, not the house's, and there are
+evenings he isn't about. In the Timeouts box, each timeout has a line **Open it for a
+grown-up on** [device] **2h** / **until 8pm**: that opens the service on that one device
+— the Living Room TV, say — for whoever is using it, and the timeout shuts it again the
+moment the window ends (the 2 hours, the 8pm switch-off, Reset, or **close it** on the
+same line). Everything else stays shut; the Devices page offers the same two buttons on
+a held service, marked ⛔, while **Everything until 8pm** always leaves a timeout's
+service out, so it can't be opened by accident. The box shows where it is open right
+now and for how long; Luke's strip never does. Activity records it as a device unblock
+"opened despite Luke's timeout — for anyone using this device" — which is the honest
+caveat: if he's on that TV in that window, it's on for him too.
+
+Settings (`config/warden.yaml`, read at startup — `docker compose restart warden` after a
+change): `timeouts.work_rule` (seed-3), `extend_at` (20:00), `extend_days` (1),
+`default_days` (5).
 
 ## 2c. Attempts — who tried what
 

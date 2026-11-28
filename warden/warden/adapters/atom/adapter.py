@@ -376,9 +376,36 @@ class Adapter(SourceAdapter):
             # Atom's atom-auth cookie is a SLIDING session — the API re-issues it on
             # every call. Save the refreshed jar so the session stays alive indefinitely
             # as long as we keep polling (capture-once, runs-forever — even in a container).
+            # His score on every topic ("atom") Atom teaches — which is how Warden knows
+            # what he finds hard (challenge.py picks the day's English challenge from
+            # it). Best-effort like the rest: a failed call keeps the last ones stored.
+            topics = await self._get_list(
+                client, f"/ms_learning/students/{sid}/score?hierarchyLevel=ATOM")
             self._persist_refreshed_cookies(client, self._state_path(ctx))
-        return self._build(ctx, subject, islands, resources, live=True, scores=scores,
-                           mocks=mocks, plan=plan)
+        res = self._build(ctx, subject, islands, resources, live=True, scores=scores,
+                          mocks=mocks, plan=plan)
+        compact = self._topic_scores(topics)
+        if compact:
+            res.extras[f"topics:{subject}"] = {"at": utcnow().isoformat(), "topics": compact}
+        return res
+
+    @staticmethod
+    def _topic_scores(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Atom's ATOM-level score rows, cut down to what is used: where the topic sits
+        and his attainment on it (0-100; topics he has never met have no score and are
+        left out)."""
+        out = []
+        for r in rows or []:
+            score = r.get("attainmentScore")
+            if (not isinstance(score, (int, float)) or isinstance(score, bool)
+                    or not r.get("atomTitle")):
+                continue
+            out.append({"subject": r.get("subjectTitle") or "", "topic": r.get("topicTitle") or "",
+                        "subtopic": r.get("subtopicTitle") or "",
+                        "atom": str(r["atomTitle"]).strip(), "score": round(float(score), 1),
+                        "mastery": r.get("masteryLevel"),
+                        "at": str(r.get("lastCalculated") or "")[:10]})
+        return out
 
     @staticmethod
     async def _get_list(client, path: str,

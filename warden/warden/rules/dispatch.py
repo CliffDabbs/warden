@@ -11,6 +11,10 @@ exactly one copy of them:
     same way, and before the write for the same reason (overrides.py).
   * "signal" (a rule reacting to data): automation must not undo a parent's hand —
     held switches are spared, and the spared set is reported in the note.
+  * a timeout (warden/timeouts.py) outranks both: the write layer keeps its switches
+    shut whatever was asked, and the note says so — "youtube kept blocked — Luke's
+    timeout until Sat 21 Nov" — so a rule's record never claims an unblock that
+    didn't happen.
 
 It also owns the timed revert behind quick actions, because that is a scheduled
 dispatch too.
@@ -24,7 +28,7 @@ from typing import TYPE_CHECKING, Any, Optional
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.date import DateTrigger
 
-from ..models import utcnow
+from ..models import ServiceState, utcnow
 from .schema import Action
 
 if TYPE_CHECKING:  # avoid an import cycle; ctx is wired in main.py
@@ -66,6 +70,14 @@ class Dispatcher:
             raise RuntimeError("AdGuard service not available")
         holds = (self.ctx.db.active_pins(utcnow().isoformat())
                  if fired_by == "signal" else {})
+        tmo = getattr(self.ctx, "timeouts", None)
+        banned = tmo.banned() if tmo is not None else {}
+        opening = getattr(action, "state", None) is ServiceState.allowed
+
+        def kept(group: str, services: list[str]) -> str:
+            shut = set(services) & banned.get(group, set()) if opening else set()
+            return tmo.kept_note({group: shut}) if shut and tmo is not None else ""
+
         k = action.kind
         if k == "set_service":
             self._require_group(action.group)
@@ -74,8 +86,10 @@ class Dispatcher:
                 return "spared: manual hold"
             if fired_by == "reset":
                 self.ctx.db.clear_pins([(action.group, action.service)])
-                await self._end_unblocks(action.group, [action.service])
+                if not opening:
+                    await self._end_unblocks(action.group, [action.service])
             await ag.set_service(action.group, action.service, action.state)
+            return kept(action.group, [action.service]) or None
         elif k == "set_group":
             self._require_group(action.group)
             group_svcs = [svc.id for svc in self.ctx.config.services_for_group(action.group)]
@@ -84,17 +98,23 @@ class Dispatcher:
                 for svc in group_svcs:
                     if svc not in held:
                         await ag.set_service(action.group, svc, action.state)
-                return f"spared {len(held)} manually-held switch(es)"
+                return (f"spared {len(held)} manually-held switch(es)"
+                        + (f"; {kept(action.group, group_svcs)}"
+                           if kept(action.group, group_svcs) else ""))
             if fired_by == "reset":
                 self.ctx.db.clear_pins([(action.group, svc) for svc in group_svcs])
-                await self._end_unblocks(action.group, group_svcs)
+                if not opening:
+                    await self._end_unblocks(action.group, group_svcs)
             await ag.set_group(action.group, action.state)
+            return kept(action.group, group_svcs) or None
         elif k == "set_client":
-            await self._require_client(ag, action.client)
+            cc = await self._require_client(ag, action.client)
             await ag.set_client(action.client, action.state)
+            return kept(cc.group, [s.id for s in self.ctx.config.services_for_group(cc.group)]) or None
         elif k == "set_client_service":
-            await self._require_client(ag, action.client)
+            cc = await self._require_client(ag, action.client)
             await ag.set_client_service(action.client, action.service, action.state)
+            return kept(cc.group, [action.service]) or None
         elif k == "set_protection":
             await ag.set_protection(action.enabled)
         elif k == "add_rule":
@@ -117,6 +137,11 @@ class Dispatcher:
         return None
 
     async def _end_unblocks(self, group: str, services: list[str]) -> None:
+        """A scheduled rule is SHUTTING these switches: the device unblocks on them end
+        (the 8pm switch-off is what "until the reset" means). A scheduled rule OPENING
+        a switch leaves them be — there is nothing to end, and under a timeout the
+        unblock is a parent's one door through the hold: the 9:15pm streaming rule
+        must not slam it (2026-11-16)."""
         keeper = getattr(self.ctx, "unblocks", None)
         if keeper is not None:
             await keeper.end_for_reset(group, services)
@@ -194,7 +219,9 @@ class Dispatcher:
         if self.ctx.config.service(sid) is None:
             raise ValueError(f"unknown service: {sid}")
 
-    async def _require_client(self, ag, name: str) -> None:
+    async def _require_client(self, ag, name: str):
         # Resolved, not config-only: a device can join a group by AdGuard tag.
-        if not any(c.name == name for c in await ag.resolve_clients()):
+        cc = next((c for c in await ag.resolve_clients() if c.name == name), None)
+        if cc is None:
             raise ValueError(f"unknown client: {name}")
+        return cc

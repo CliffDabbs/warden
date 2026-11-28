@@ -48,3 +48,6 @@ iac/out/
 Thumbs.db
 .idea/
 *.swp
+
+# Node (UI test deps)
+node_modules/

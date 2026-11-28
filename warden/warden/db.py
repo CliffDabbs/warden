@@ -115,7 +115,26 @@ CREATE TABLE IF NOT EXISTS device_unblocks (
     expires_at TEXT NOT NULL,
     actor TEXT DEFAULT 'user',
     until TEXT DEFAULT 'reset',     -- reset | 2h: what the parent picked
+    despite TEXT,                   -- a timeout's id: opened on this one device in spite of it
     PRIMARY KEY (client, service)
+);
+CREATE TABLE IF NOT EXISTS timeouts (
+    -- One service taken away from one child for a run of days (warden/timeouts.py).
+    -- It holds the named group switches shut on every local day before `until`, and
+    -- each evening a day without the work moves `until` out by a day.
+    id TEXT PRIMARY KEY,
+    subject TEXT NOT NULL,
+    service TEXT NOT NULL,
+    groups TEXT NOT NULL,           -- JSON list of group names
+    started_at TEXT NOT NULL,
+    until TEXT NOT NULL,            -- local ISO date: the day it lifts
+    days INTEGER NOT NULL,
+    reason TEXT DEFAULT '',
+    actor TEXT DEFAULT 'user',
+    history TEXT NOT NULL,          -- JSON list [{at, by, change, until, why}]
+    checked_day TEXT,               -- the last local day the evening check ran
+    ended_at TEXT,
+    ended_by TEXT
 );
 CREATE TABLE IF NOT EXISTS device_identity (
     -- What a managed device IS, beyond the IP AdGuard knows it by: its MAC
@@ -157,7 +176,9 @@ CREATE TABLE IF NOT EXISTS practice_attempts (
     -- rows — otherwise a number he fixed would read as two numbers tried.
     task_id TEXT,
     try_no INTEGER NOT NULL DEFAULT 1,
-    held_back INTEGER NOT NULL DEFAULT 0   -- he was told the count, not which ones
+    held_back INTEGER NOT NULL DEFAULT 0,  -- he was told the count, not which ones
+    kind TEXT                   -- NULL = a number written | mirror = a grid of digits,
+                                -- some back to front, to spot (`digits` = its cells)
 );
 CREATE INDEX IF NOT EXISTS ix_practice_day ON practice_attempts(subject, day);
 CREATE INDEX IF NOT EXISTS ix_practice_at ON practice_attempts(subject, id DESC);
@@ -252,7 +273,11 @@ CREATE TABLE IF NOT EXISTS handwriting_pages (
     reads INTEGER NOT NULL DEFAULT 0,
     llm_ref TEXT,
     task TEXT,                   -- JSON: the passage's number, who wrote it, its question
-    answer_mark TEXT             -- right | not_right | missing; NULL = no question
+    answer_mark TEXT,            -- right | not_right | missing; NULL = no question
+    kind TEXT,                   -- page (the daily one) | extra (the A4 page for a day off)
+    credit TEXT,                 -- extra: the timeout id(s) it earned a day off, else NULL
+    quality REAL,                -- 0-1: how neatly it is written (handwriting.grade_of)
+    grading TEXT                 -- JSON: the neatness readings behind `quality`
 );
 CREATE INDEX IF NOT EXISTS ix_handwriting_day ON handwriting_pages(subject, day);
 CREATE INDEX IF NOT EXISTS ix_handwriting_file ON handwriting_pages(file, file_size, file_mtime);
@@ -297,8 +322,12 @@ class DB:
             "audit": [("ref", "TEXT")],
             "practice_attempts": [("task_id", "TEXT"),
                                   ("try_no", "INTEGER NOT NULL DEFAULT 1"),
-                                  ("held_back", "INTEGER NOT NULL DEFAULT 0")],
-            "handwriting_pages": [("task", "TEXT"), ("answer_mark", "TEXT")],
+                                  ("held_back", "INTEGER NOT NULL DEFAULT 0"),
+                                  ("kind", "TEXT")],
+            "handwriting_pages": [("task", "TEXT"), ("answer_mark", "TEXT"),
+                                  ("kind", "TEXT"), ("credit", "TEXT"),
+                                  ("quality", "REAL"), ("grading", "TEXT")],
+            "device_unblocks": [("despite", "TEXT")],
         }
         for table, cols in wanted.items():
             try:
@@ -735,11 +764,12 @@ class DB:
     def add_unblock(self, u) -> None:
         with self._lock:
             self._conn.execute(
-                "INSERT INTO device_unblocks (client,service,created_at,expires_at,actor,until) "
-                "VALUES (?,?,?,?,?,?) ON CONFLICT(client,service) DO UPDATE SET "
+                "INSERT INTO device_unblocks (client,service,created_at,expires_at,actor,until,"
+                "despite) VALUES (?,?,?,?,?,?,?) ON CONFLICT(client,service) DO UPDATE SET "
                 "created_at=excluded.created_at, expires_at=excluded.expires_at, "
-                "actor=excluded.actor, until=excluded.until",
-                (u.client, u.service, u.created_at, u.expires_at, u.actor, u.until))
+                "actor=excluded.actor, until=excluded.until, despite=excluded.despite",
+                (u.client, u.service, u.created_at, u.expires_at, u.actor, u.until,
+                 getattr(u, "despite", None)))
             self._conn.commit()
 
     def list_unblocks(self) -> list:
@@ -748,12 +778,15 @@ class DB:
             "SELECT * FROM device_unblocks ORDER BY client, service").fetchall()
         return [DeviceUnblock(**dict(r)) for r in rows]
 
-    def live_unblocks(self, now_iso: str) -> dict[str, set[str]]:
-        """{client: {service, ...}} for unblocks still standing — what group writes skip."""
+    def live_unblocks(self, now_iso: str, despite_only: bool = False) -> dict[str, set[str]]:
+        """{client: {service, ...}} for unblocks still standing — what group writes skip.
+        `despite_only`: just the ones a parent made in spite of a timeout — the devices
+        the hold spares (AdGuardService.spared)."""
         out: dict[str, set[str]] = {}
-        for r in self._conn.execute(
-                "SELECT client, service FROM device_unblocks WHERE expires_at > ?",
-                (now_iso,)):
+        sql = "SELECT client, service FROM device_unblocks WHERE expires_at > ?"
+        if despite_only:
+            sql += " AND despite IS NOT NULL"
+        for r in self._conn.execute(sql, (now_iso,)):
             out.setdefault(r["client"], set()).add(r["service"])
         return out
 
@@ -784,6 +817,46 @@ class DB:
             self._conn.execute(f"DELETE FROM device_unblocks{clause}", args)
             self._conn.commit()
         return rows
+
+    # ── timeouts (timeouts.py) ───────────────────────────────────────────────
+    def _timeout_row(self, r) -> "Timeout":
+        from .models import Timeout
+        d = dict(r)
+        d["groups"] = json.loads(d.get("groups") or "[]")
+        d["history"] = json.loads(d.get("history") or "[]")
+        return Timeout(**d)
+
+    def save_timeout(self, t) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO timeouts (id,subject,service,groups,started_at,until,days,"
+                "reason,actor,history,checked_day,ended_at,ended_by) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                "until=excluded.until, days=excluded.days, reason=excluded.reason, "
+                "history=excluded.history, checked_day=excluded.checked_day, "
+                "ended_at=excluded.ended_at, ended_by=excluded.ended_by",
+                (t.id, t.subject, t.service, json.dumps(t.groups), t.started_at, t.until,
+                 int(t.days), t.reason, t.actor, json.dumps(t.history), t.checked_day,
+                 t.ended_at, t.ended_by))
+            self._conn.commit()
+
+    def get_timeout(self, tid: str):
+        r = self._conn.execute("SELECT * FROM timeouts WHERE id=?", (tid,)).fetchone()
+        return self._timeout_row(r) if r else None
+
+    def live_timeouts(self) -> list:
+        """Every timeout not yet ended, oldest first. Whether one still STANDS on a
+        given day (`until` not reached) is the service's call, not the table's."""
+        rows = self._conn.execute(
+            "SELECT * FROM timeouts WHERE ended_at IS NULL ORDER BY started_at").fetchall()
+        return [self._timeout_row(r) for r in rows]
+
+    def recent_timeouts(self, since_iso: str) -> list:
+        """Ended ones too, for the record: anything started or ended since."""
+        rows = self._conn.execute(
+            "SELECT * FROM timeouts WHERE ended_at IS NULL OR ended_at >= ? "
+            "ORDER BY started_at DESC", (since_iso,)).fetchall()
+        return [self._timeout_row(r) for r in rows]
 
     # ── device identity (devicewatch.py) ─────────────────────────────────────
     def get_identity(self, client: str) -> Optional[dict]:
@@ -966,17 +1039,19 @@ class DB:
                              passed: bool, digits: list[dict], strokes: list,
                              ms: int = 0, judged_by: str = "shape",
                              task_id: str = "", try_no: int = 1,
-                             held_back: bool = False) -> int:
-        """Record one CHECK of a written number, then age out the oldest drawings."""
+                             held_back: bool = False, kind: str = "") -> int:
+        """Record one CHECK of a written number — or one round of spotting the
+        back-to-front ones (`kind="mirror"`, `digits` = its cells) — then age out the
+        oldest drawings."""
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO practice_attempts "
                 "(at,day,subject,number,words,passed,digits,strokes,ms,judged_by,"
-                "task_id,try_no,held_back) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "task_id,try_no,held_back,kind) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (utcnow().isoformat(), day, subject, number, words, int(passed),
-                 json.dumps(digits), json.dumps(strokes), ms, judged_by,
-                 task_id or None, try_no, int(held_back)))
+                 json.dumps(digits), json.dumps(strokes) if strokes is not None else None,
+                 ms, judged_by, task_id or None, try_no, int(held_back), kind or None))
             self._conn.execute(
                 "UPDATE practice_attempts SET strokes=NULL WHERE strokes IS NOT NULL "
                 "AND id <= (SELECT MAX(id) FROM practice_attempts) - ?",
@@ -998,7 +1073,7 @@ class DB:
         wants to see, and it is invisible at the whole-number level.
         """
         rows = self._conn.execute(
-            "SELECT COALESCE(task_id, 'row-' || id) AS tid, try_no, passed, digits "
+            "SELECT COALESCE(task_id, 'row-' || id) AS tid, try_no, passed, digits, kind "
             "FROM practice_attempts WHERE subject=? AND day=? ORDER BY id",
             (subject, day)).fetchall()
 
@@ -1007,12 +1082,14 @@ class DB:
         numbers: dict[str, dict] = {}          # insertion order = the order he did them
         for r in rows:
             n = numbers.setdefault(r["tid"], {"right": False, "first_time": False,
-                                              "checks": 0})
+                                              "checks": 0, "kind": r["kind"] or "write"})
             n["checks"] += 1
             if r["passed"]:
                 n["right"] = True
                 if r["try_no"] <= 1:
                     n["first_time"] = True
+            if r["kind"] == "mirror":
+                continue        # a grid he looked at, not digits he wrote: no per-digit tally
             for d in json.loads(r["digits"] or "[]"):
                 slot = per.setdefault(str(d.get("expect")),
                                       {"right": 0, "backwards": 0, "other": 0})
@@ -1040,17 +1117,26 @@ class DB:
             "checks": len(rows),
             "streak": streak, "best_streak": best,
             "digits": per,
+            # the two exercises apart: numbers written, and grids of back-to-front
+            # digits spotted — `tried`/`right` above count both
+            "written": {"tried": sum(1 for n in numbers.values() if n["kind"] != "mirror"),
+                        "right": sum(1 for n in numbers.values()
+                                     if n["kind"] != "mirror" and n["right"])},
+            "spotted": {"tried": sum(1 for n in numbers.values() if n["kind"] == "mirror"),
+                        "right": sum(1 for n in numbers.values()
+                                     if n["kind"] == "mirror" and n["right"])},
         }
 
     def practice_recent(self, subject: str, limit: int = 20) -> list[dict]:
         rows = self._conn.execute(
-            "SELECT id,at,day,number,words,passed,digits,ms,judged_by "
+            "SELECT id,at,day,number,words,passed,digits,ms,judged_by,kind "
             "FROM practice_attempts WHERE subject=? ORDER BY id DESC LIMIT ?",
             (subject, limit)).fetchall()
         return [{"id": r["id"], "at": r["at"], "day": r["day"], "number": r["number"],
                  "words": r["words"], "passed": bool(r["passed"]),
                  "digits": json.loads(r["digits"] or "[]"),
-                 "ms": r["ms"], "judged_by": r["judged_by"]} for r in rows]
+                 "ms": r["ms"], "judged_by": r["judged_by"],
+                 "kind": r["kind"] or "write"} for r in rows]
 
     def practice_history(self, subject: str, days: int = 14) -> list[dict]:
         """One row per day — the shape of how it is going, for the page's little chart."""
@@ -1062,7 +1148,7 @@ class DB:
                 for r in reversed(rows)]
 
     # ── scanned handwriting pages ────────────────────────────────────────────
-    _HW_JSON = ("reading", "task")
+    _HW_JSON = ("reading", "task", "grading")
 
     def _hw_row(self, r) -> dict:
         d = dict(r)
@@ -1132,6 +1218,15 @@ class DB:
         return self._conn.execute(
             "SELECT COUNT(DISTINCT day) FROM handwriting_pages WHERE subject=? AND day<? "
             "AND status='accepted'", (subject, day)).fetchone()[0]
+
+    def handwriting_credits(self, subject: str, day: Optional[str] = None) -> list[dict]:
+        """Extra pages that earned a day off a timeout — all of them, or `day`'s.
+        Oldest first: their count is which extra passage comes next."""
+        q = "SELECT * FROM handwriting_pages WHERE subject=? AND credit IS NOT NULL AND credit != ''"
+        args: tuple = (subject,)
+        if day:
+            q, args = q + " AND day=?", (subject, day)
+        return [self._hw_row(r) for r in self._conn.execute(q + " ORDER BY id", args).fetchall()]
 
     def handwriting_last_counted_day(self, subject: str, before: str) -> Optional[str]:
         """The latest day before `before` with a page that counted, or None."""

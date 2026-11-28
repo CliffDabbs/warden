@@ -20,11 +20,18 @@ async def get_state(request: Request) -> dict:
     `holds` rides alongside (not inside) the snapshot: manual flips the dynamic
     evaluator must not undo, keyed "group/service", so the UI can badge them.
     `unblocks` likewise: services unblocked by hand on one device, keyed by device.
+    `timeouts`: the services held shut for a child for a run of days (timeouts.py) —
+    without the reasons, which are a parent's (GET /api/timeouts).
     """
     ctx = request.app.state.ctx
     snap = await ctx.adguard.snapshot()
     return {**snap.model_dump(mode="json"), "holds": _holds(ctx),
-            "unblocks": device_unblocks(ctx)}
+            "unblocks": device_unblocks(ctx), "timeouts": timeouts_view(ctx)}
+
+
+def timeouts_view(ctx) -> list:
+    tmo = getattr(ctx, "timeouts", None)
+    return tmo.view() if tmo is not None else []
 
 
 def _holds(ctx) -> dict:
@@ -40,7 +47,7 @@ def device_unblocks(ctx) -> dict:
     for u in ctx.db.list_unblocks():
         out.setdefault(u.client, []).append(
             {"service": u.service, "until": u.until, "expires_at": u.expires_at,
-             "actor": u.actor})
+             "actor": u.actor, "despite": u.despite})
     return out
 
 

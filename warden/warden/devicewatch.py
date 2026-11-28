@@ -8,14 +8,26 @@ household tried switch after switch to make it work. Nothing in Warden noticed.
 
 Three jobs, every `network.poll_seconds`:
 
-1. **Follow** (needs `network.leases_host`). The DHCP server's leases and ARP table say
-   which MAC address holds which IP right now (leases.py). Each managed device is bound
-   to its MAC(s) the first time it is seen; when a MAC turns up at a new address,
-   Warden rewrites that device's addresses in AdGuard and says so in the Activity
-   feed — no static IPs needed. A second network adapter announcing the same,
-   distinctive hostname (Luke's laptop on WiFi as well as its dock) is adopted too. An
-   address another AdGuard client still claims is taken from it only when that client
-   is one Warden follows itself; anything else is reported, not overwritten.
+1. **Follow** (needs `network.leases_host`). The router says, right now, which MAC is
+   at which address (ARP) and which NAME each address registered when it took its
+   lease (leases.py). Each managed device is bound to its MAC(s) and hostname the
+   first time it is seen; Warden then keeps that device's addresses in AdGuard exactly
+   where it is, and says so in the Activity feed — no static IPs needed.
+
+   **The name an address registered decides who it belongs to.** A Surface Dock has
+   its own network adapter: a laptop plugged into one shows up with the DOCK's MAC at
+   the dock's address, and only the name it gave DHCP says which laptop it is. On
+   2026-11-06 Luke's laptop (`surface`) sat on Asta's desk dock as an unknown .170 and
+   watched YouTube for an hour and a half. So:
+     * a device with a distinctive hostname is followed to every address registered
+       under that name — Wi-Fi, its own dock, anyone else's dock;
+     * an address registered under ANOTHER name is never taken, and is given up if
+       held — when Asta's work laptop goes back on her dock, .170 leaves Luke's laptop
+       within one poll, whatever MAC is behind it. Her laptop is never given his rules;
+     * MACs are no longer "adopted" by hostname: a dock's MAC would stick to whoever
+       docked first.
+   An address another AdGuard client still claims is taken from it only when that
+   client is one Warden follows itself; anything else is reported, not overwritten.
 
 2. **Warn** (works without leases). From the query-log tally (querylog.py): a managed
    device with no DNS at any of its addresses for `network.silent_hours`, or an address
@@ -34,6 +46,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -84,8 +97,9 @@ class DeviceWatch:
         self._task: Optional[asyncio.Task] = None
         self._lock = asyncio.Lock()
         self.leases: list[Lease] = []
+        self.names: dict[str, str] = {}         # ip -> name registered with pfSense
         self.lease_status: dict[str, Any] = {"configured": False, "ok": None, "server": "",
-                                             "count": 0, "at": None, "error": ""}
+                                             "count": 0, "names": 0, "at": None, "error": ""}
         self.issues: list[dict] = []
         self.moves: list[dict] = []             # the last few moves, for the page
         self.last_run: Optional[str] = None
@@ -117,7 +131,9 @@ class DeviceWatch:
                 raise
             except Exception:
                 log.exception("device watch failed")
-            await asyncio.sleep(max(60, int(self.cfg.poll_seconds or 300)))
+            # Short: the gap between a laptop docking somewhere new and its rules
+            # following it is one poll.
+            await asyncio.sleep(max(15, int(self.cfg.poll_seconds or 30)))
 
     # ── one look ─────────────────────────────────────────────────────────────
     async def run(self) -> dict[str, Any]:
@@ -139,12 +155,13 @@ class DeviceWatch:
         st = self.lease_status
         st["configured"] = bool(self.cfg.leases_host)
         if not st["configured"]:
-            self.leases = []
-            st.update(ok=None, error="", count=0, server="")
+            self.leases, self.names = [], {}
+            st.update(ok=None, error="", count=0, names=0, server="")
             return
         try:
-            self.leases, st["server"] = await read_leases(self.ctx)
-            st.update(ok=True, error="", count=len(self.leases), at=utcnow().isoformat())
+            self.leases, st["server"], self.names = await read_leases(self.ctx)
+            st.update(ok=True, error="", count=len(self.leases), names=len(self.names),
+                      at=utcnow().isoformat())
         except Exception as e:
             # keep the last good leases: a pfSense reboot must not undo every binding
             st.update(ok=False, error=f"{type(e).__name__}: {e}"[:300], at=utcnow().isoformat())
@@ -178,9 +195,17 @@ class DeviceWatch:
         return [c for c in directory.get("clients") or []
                 if c.get("name") in groups and c.get("name") not in self.ctx.config.unmanaged]
 
+    def _registered(self) -> dict[str, str]:
+        """{ip: the name the device at that address gave DHCP}. pfSense's resolver
+        registrations are the live answer; a live DHCP lease's own hostname fills any
+        address they don't cover."""
+        out = {l.ip: short_host(l.hostname) for l in self.leases
+               if l.active and l.source == "dhcp" and short_host(l.hostname)}
+        out.update({ip: short_host(h) for ip, h in self.names.items() if short_host(h)})
+        return out
+
     def _hostname_of(self, ip: str, rdns: dict[str, str]) -> str:
-        lease = self._lease_by_ip().get(ip)
-        return short_host(lease.hostname) if lease and lease.hostname else rdns.get(ip, "")
+        return self._registered().get(ip) or rdns.get(ip, "")
 
     def _generic(self, hostname: str) -> bool:
         return not hostname or hostname in {h.lower() for h in self.cfg.generic_hostnames}
@@ -210,47 +235,56 @@ class DeviceWatch:
 
     # ── following ────────────────────────────────────────────────────────────
     async def _follow(self, directory: dict) -> list[dict]:
-        """Rewrite AdGuard's addresses for any managed device whose MAC has moved."""
+        """Keep AdGuard's addresses for each managed device exactly where it is now:
+        every address registered under its (distinctive) name, plus wherever its own
+        MACs are — and never an address registered under someone else's name."""
         idents = self.ctx.db.list_identities()
         clients = {c["name"]: c for c in directory.get("clients") or []}
         managed = {c["name"] for c in self._managed(directory)}
         holder = {i: c["name"] for c in clients.values() for i in c.get("ids") or []}
-        mac_owner = {m: n for n, d in idents.items() for m in d["macs"]}
+        names = self._registered()
         moves: list[dict] = []
 
-        # a second adapter with the same distinctive hostname is the same device
+        # Two followed devices claiming one distinctive name: follow neither by it.
         host_owner: dict[str, Optional[str]] = {}
-        for n, d in idents.items():
-            h = d.get("hostname") or ""
+        for n in managed:
+            h = short_host((idents.get(n) or {}).get("hostname") or "")
             if h and not self._generic(h):
-                host_owner[h] = None if h in host_owner else n     # None = two claim it
-        for l in self.leases:
-            h = short_host(l.hostname)
-            owner = host_owner.get(h)
-            if (l.active and l.source == "dhcp" and owner and owner in managed
-                    and l.mac not in mac_owner):
-                d = idents[owner]
-                self.ctx.db.set_identity(owner, macs=d["macs"] + [l.mac],
-                                         hostname=d.get("hostname"), kind=d.get("kind"))
-                d["macs"] = d["macs"] + [l.mac]
-                mac_owner[l.mac] = owner
-                await self.ctx.audit("devicewatch", "device.adapter", owner,
-                                     f"another network adapter announcing “{h}” "
-                                     f"({l.mac} at {l.ip}) — following it too")
+                host_owner[h] = None if h in host_owner else n
 
         for name in sorted(managed):
             d = idents.get(name)
-            if not d or not d["macs"]:
+            if not d:
                 continue
-            now_ips = sorted({l.ip for l in self.leases if l.active and l.mac in d["macs"]})
-            if not now_ips:
-                continue                        # switched off: leave its addresses be
+            host = short_host(d.get("hostname") or "")
+            by_name_ok = bool(host) and host_owner.get(host) == name
+            if not d["macs"] and not by_name_ok:
+                continue
+
+            def foreign(ip: str) -> bool:
+                # pfSense says a device with a different name took this address
+                reg = names.get(ip)
+                return bool(host and reg and reg != host)
+
+            by_mac = {l.ip for l in self.leases
+                      if l.active and l.mac in d["macs"] and not foreign(l.ip)}
+            by_name = {ip for ip, h in names.items() if by_name_ok and h == host}
             cur = list(clients[name].get("ids") or [])
             cur_ips = [i for i in cur if _ipv4(i)]
-            # Exactly where its own MACs are now. An old address nobody holds is not
-            # kept "just in case": a stale address is what handed the TV the kids'
-            # rules — whoever DHCP gives it to next inherits this device's.
-            want = list(now_ips)
+            gone = [i for i in cur_ips if foreign(i)]
+            # Exactly where it is now. An old address nobody holds is not kept "just in
+            # case": a stale address is what handed the TV the kids' rules — whoever
+            # DHCP gives it to next inherits this device's.
+            now_ips = by_mac | by_name
+            if not now_ips:
+                # switched off: leave its addresses be — except one another device
+                # has registered since, which is that device's now
+                now_ips = {i for i in cur_ips if i not in gone}
+                if not now_ips:
+                    if gone:
+                        moves.append(await self._release_all(name, cur, gone, d, names))
+                    continue
+            want = sorted(now_ips)
             if set(want) == set(cur_ips):
                 continue
             blocked = []
@@ -274,8 +308,14 @@ class DeviceWatch:
                 self._note_blocked(name, blocked)
             if not want:
                 # Never leave a device with no address at all: unrecognised, it would
-                # fall out of every rule. Keep what it has and let the warning say why.
-                continue
+                # fall out of every rule. Keep what it has and let the warning say why —
+                # but still give up any address another device has registered since.
+                want = [i for i in cur_ips if i not in gone]
+                if not want and gone:
+                    moves.append(await self._release_all(name, cur, gone, d, names))
+                    continue
+                if not want or set(want) == set(cur_ips):
+                    continue
             new_ids = [i for i in cur if not _ipv4(i)] + want
             if set(new_ids) == set(cur):
                 continue
@@ -287,16 +327,53 @@ class DeviceWatch:
             clients[name]["ids"] = new_ids
             for ip in want:
                 holder[ip] = name
+            how = []
+            if by_name & set(want):
+                how.append(f"by name “{host}”")
+            if by_mac & set(want):
+                how.append(f"by MAC {', '.join(d['macs'])}")
+            gave_up = [i for i in gone if i not in want]
             move = {"device": name, "from": cur_ips, "to": want, "at": utcnow().isoformat(),
-                    "macs": d["macs"], "blocked": blocked}
+                    "macs": d["macs"], "blocked": blocked,
+                    "released": [{"ip": i, "now": names.get(i)} for i in gave_up]}
             moves.append(move)
             self.moves = ([move] + self.moves)[:20]
             await self.ctx.audit(
                 "devicewatch", "device.moved", name,
-                f"{', '.join(cur_ips) or 'no address'} → {', '.join(want)} "
-                f"(followed by MAC {', '.join(d['macs'])})"
+                f"{', '.join(cur_ips) or 'no address'} → {', '.join(want)}"
+                + (f" (followed {' and '.join(how)})" if how else "")
+                + (f" · gave up {', '.join(f'{i} (now “{names.get(i)}”)' for i in gave_up)}"
+                   if gave_up else "")
                 + (f" · couldn't take {'; '.join(blocked)}" if blocked else ""))
         return moves
+
+    async def _release_all(self, name: str, cur: list[str], gone: list[str], d: dict,
+                           names: dict[str, str]) -> dict:
+        """Every address this device had is registered to another device now. Give them
+        all up — keeping one would hand that device this one's rules (Asta's work laptop
+        back on her dock must never get Luke's). AdGuard can't hold a client with no id
+        at all, so it keeps its own MAC, which matches nothing while AdGuard isn't the
+        DHCP server: the device is parked, and picked up again by name or MAC as soon
+        as it appears."""
+        keep = [i for i in cur if not _ipv4(i)]
+        if not keep:
+            slug = re.sub(r"[^a-z0-9-]+", "-", (d.get("hostname") or name).lower()).strip("-")
+            keep = [d["macs"][0]] if d.get("macs") else [f"warden-{slug or 'device'}"[:63]]
+        move = {"device": name, "from": [i for i in cur if _ipv4(i)], "to": [],
+                "at": utcnow().isoformat(), "macs": d.get("macs") or [], "blocked": [],
+                "released": [{"ip": i, "now": names.get(i)} for i in gone]}
+        try:
+            await self.ctx.adguard.set_client_ids(name, keep)
+        except Exception as e:
+            self._note_blocked(name, [f"couldn't give up {', '.join(gone)}, which another "
+                                      f"device has registered: AdGuard refused: {e}"])
+            return {**move, "to": move["from"], "blocked": [str(e)]}
+        self.moves = ([move] + self.moves)[:20]
+        await self.ctx.audit(
+            "devicewatch", "device.moved", name,
+            f"gave up {', '.join(f'{i} (now “{names.get(i)}”)' for i in gone)} — every "
+            f"address it had is another device's now; parked until it's seen again")
+        return move
 
     def _note_blocked(self, name: str, why: list[str]) -> None:
         self._pending_blocked = getattr(self, "_pending_blocked", {})
@@ -306,7 +383,8 @@ class DeviceWatch:
     def _find_issues(self, directory: dict, book: dict[str, dict]) -> list[dict]:
         from .querylog import looks_like
         out: list[dict] = []
-        rdns = self._rdns(directory)
+        registered = self._registered()
+        rdns = {**self._rdns(directory), **registered}    # pfSense's names are the live ones
         idents = self.ctx.db.list_identities()
         clients = {c["name"]: c for c in directory.get("clients") or []}
         holder = {i: c["name"] for c in clients.values() for i in c.get("ids") or []}
@@ -326,7 +404,9 @@ class DeviceWatch:
                                if host and not self._generic(host) and h == host
                                and ip not in ips)
             for l in self.leases:
-                if l.active and l.mac in (d.get("macs") or []) and l.ip not in ips:
+                reg = registered.get(l.ip)
+                if (l.active and l.mac in (d.get("macs") or []) and l.ip not in ips
+                        and not (host and reg and reg != host)):   # not someone else's dock
                     elsewhere.append(l.ip)
             elsewhere = sorted(set(elsewhere))
 
@@ -378,7 +458,7 @@ class DeviceWatch:
         from .querylog import looks_like
         directory = await self.ctx.adguard.directory()
         book = self._address_book()
-        rdns = self._rdns(directory)
+        rdns = {**self._rdns(directory), **self._registered()}
         by_ip = self._lease_by_ip()
         known_ids = {i for c in directory.get("clients") or [] for i in c.get("ids") or []
                      if _ipv4(i)}

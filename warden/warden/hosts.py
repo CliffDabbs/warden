@@ -29,6 +29,9 @@ from typing import Any, Optional
 from .models import HostConfig, ManagedServiceConfig
 
 log = logging.getLogger("warden.hosts")
+# asyncssh logs a dozen INFO lines per connection; the device watch reads pfSense every
+# 30s, which would be ~35k lines a day of "Connected… Auth succeeded… Channel closed".
+logging.getLogger("asyncssh").setLevel(logging.WARNING)
 
 CONNECT_TIMEOUT = 12
 COMMAND_TIMEOUT = 45

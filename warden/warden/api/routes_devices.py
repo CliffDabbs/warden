@@ -30,6 +30,9 @@ class UnblockBody(BaseModel):
     client: str
     services: list[str] = Field(default_factory=list)     # empty = all of its group's
     until: str = "reset"                                  # reset | 2h
+    # open a switch a timeout holds, on this one device, for this while (named
+    # services only — "all" never does); the row records which timeout
+    despite: bool = False
 
 
 class ReblockBody(BaseModel):
@@ -94,7 +97,7 @@ async def list_devices(request: Request) -> dict:
 async def unblock(body: UnblockBody, request: Request) -> dict:
     ctx = _ctx(request)
     rows = await _guard(ctx.unblocks.unblock(body.client, body.services, body.until,
-                                             actor(request)))
+                                             actor(request), despite=body.despite))
     return {"ok": True, "unblocks": [r.model_dump() for r in rows]}
 
 

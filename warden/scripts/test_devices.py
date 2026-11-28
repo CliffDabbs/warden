@@ -316,6 +316,15 @@ KEA = ("address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,fqdn_r
        "hostname,state,user_context,pool_id\n"
        "10.7.11.166,da:00:00:00:00:09,,7200,4102444800,1,0,0,fire-tablet.home.arpa,0,,0\n"
        "10.7.11.170,de:ad:be:ef:00:01,,7200,1000,1,0,0,astasurface,0,,0\n")
+NAMES = """
+local-data: "surface.home.arpa. 240000 IN A 10.7.11.54"
+local-data: "54.11.7.10.in-addr.arpa. 240000 IN PTR surface.home.arpa."
+local-data: "surface.home.arpa. 240000 IN A 10.7.11.170"
+local-data: "170.11.7.10.in-addr.arpa. 240000 IN PTR surface.home.arpa."
+local-data: "AP-036614123657.home.arpa. 240000 IN A 10.7.11.184"
+local-data: "184.11.7.10.in-addr.arpa. 240000 IN PTR AP-036614123657.home.arpa."
+local-data: "printer.home.arpa. 240000 IN A 10.7.11.99"
+"""
 ARP = ("? (10.7.11.30) at 00:04:4b:00:00:30 on igb1 expires in 1135 seconds [ethernet]\n"
        "? (10.7.11.2) at 00:00:00:00:00:02 on igb1 permanent [ethernet]\n"
        "? (10.7.11.99) at (incomplete) on igb1 expired [ethernet]\n")
@@ -350,6 +359,27 @@ def test_leases():
           (L.randomised("da:00:00:00:00:09"), L.randomised("00:04:4b:00:00:30")), (True, False))
     check_true("the command runs under /bin/sh (a pfSense shell account is tcsh)",
                L.COMMAND.startswith("/bin/sh -c "))
+    check_true("…and reads pfSense's registered names", L.NAMES_FILE in L.COMMAND)
+
+    # pfSense 2.9's resolver registrations — the live names (Kea's file went stale)
+    names = L.parse_names(NAMES)
+    check("registered names: PTR per address, A fills the gaps, first label, lower case",
+          names, {"10.7.11.54": "surface", "10.7.11.170": "surface",
+                  "10.7.11.184": "ap-036614123657", "10.7.11.99": "printer"})
+    stale = ("address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,fqdn_rev,"
+             "hostname,state,user_context,pool_id\n"
+             "10.7.11.170,70:a8:d3:77:be:b5,,720000,1000,1,0,0,astasurface,0,,0\n")
+    out = (f"{L._ISC_MARK}\n{L._KEA_MARK}\n{stale}{L._NAMES_MARK}\n{NAMES}\n"
+           f"{L._ARP_MARK}\n? (10.7.11.170) at a0:4a:5e:e6:45:fd on igc2 expires in 900 "
+           f"seconds [ethernet]\n")
+    leases, server = L.parse_output(out)
+    check("a Kea file with nothing live in it doesn't count: ARP, named by pfSense",
+          (server, [(l.ip, l.mac, l.hostname, l.source) for l in leases if l.active]),
+          ("arp", [("10.7.11.170", "a0:4a:5e:e6:45:fd", "surface", "arp")]))
+    check("…and the stale lease's old name (astasurface) is not what .170 is called",
+          [l.hostname for l in leases if l.ip == "10.7.11.170" and l.active], ["surface"])
+    check("sections cut right even with a mark missing (an older command)",
+          L.parse_output(f"{L._KEA_MARK}\n{KEA}\n{L._ARP_MARK}\n{ARP}")[1], "kea")
 
 
 # ── 4. following, warnings, sorting ──────────────────────────────────────────
@@ -430,6 +460,82 @@ async def test_follow():
           (fake._clients["Living Room TV"]["ids"], out["taken_from"],
            fake._clients["Occulus Quest"]["ids"]),
           (["10.7.11.176"], "Occulus Quest", []))
+
+
+async def test_dock():
+    print("-- docks: known by name, never by the dock's MAC (6 November, replayed) --")
+    ctx, fake, audits = await make("dock", leases_host="pfsense")
+    wifi, asta_dock = "78:86:2e:3d:25:38", "a0:4a:5e:e6:45:fd"
+    fake._clients["surfacelaptop7"]["ids"] = ["10.7.11.54"]
+    watch = DeviceWatch(ctx)
+    watch._read_leases = _no_read
+    ctx.querylog = FakeQuerylog({})
+    laptop = lambda: sorted(fake._clients["surfacelaptop7"]["ids"])           # noqa: E731
+    holders = lambda ip: [n for n, c in fake._clients.items() if ip in c["ids"]]  # noqa: E731
+
+    # Asta's work laptop on her dock; Luke's laptop on WiFi at .54
+    watch.leases = [lease("10.7.11.54", wifi, source="arp"),
+                    lease("10.7.11.170", asta_dock, source="arp")]
+    watch.names = {"10.7.11.54": "surface", "10.7.11.170": "ap-036614123657"}
+    await watch.run()
+    ident = ctx.db.list_identities()["surfacelaptop7"]
+    check("first sight: the laptop is bound to its WiFi MAC and its name",
+          (ident["macs"], ident["hostname"]), ([wifi], "surface"))
+    check("…Asta's dock address is nobody's", holders("10.7.11.170"), [])
+
+    # 17:59 — Luke plugs his laptop into Asta's dock: the dock's MAC, his name
+    watch.names["10.7.11.170"] = "surface"
+    await watch.run()
+    check("his laptop is followed onto Asta's dock, by name", laptop(),
+          ["10.7.11.170", "10.7.11.54"])
+    check_true("…and the feed says how",
+               any(a[1] == "device.moved" and "by name “surface”" in a[3] for a in audits))
+    check("…so the kids' blocks reach him there",
+          blocked(fake, "surfacelaptop7"), sorted(SVCS))
+
+    # 19:25 — off the dock, back on WiFi; the registration lingers, nobody else has .170
+    watch.leases = [lease("10.7.11.54", wifi, source="arp")]
+    await watch.run()
+    check("off the dock: nothing changes while .170 is still registered to him", laptop(),
+          ["10.7.11.170", "10.7.11.54"])
+
+    # Asta docks her work laptop: .170 registers as hers
+    watch.leases = [lease("10.7.11.54", wifi, source="arp"),
+                    lease("10.7.11.170", asta_dock, source="arp")]
+    watch.names["10.7.11.170"] = "ap-036614123657"
+    await watch.run()
+    check("Asta docks: .170 is given up at once — her laptop never gets his rules",
+          (laptop(), holders("10.7.11.170")), (["10.7.11.54"], []))
+    check_true("…and the feed says whose it is now",
+               any(a[1] == "device.moved" and "gave up 10.7.11.170 (now “ap-036614123657”)"
+                   in a[3] for a in audits))
+
+    # even with the dock's MAC wrongly bound to the laptop, the name wins
+    ctx.db.set_identity("surfacelaptop7", macs=[wifi, asta_dock], hostname="surface",
+                        kind="Windows PC")
+    await watch.run()
+    check("a dock MAC bound to the laptop still can't take Asta's registered address",
+          (laptop(), holders("10.7.11.170")), (["10.7.11.54"], []))
+
+    # the laptop switched off, and the one address it had is now someone else's
+    fake._clients["surfacelaptop7"]["ids"] = ["10.7.11.170"]
+    ctx.db.set_identity("surfacelaptop7", macs=[wifi], hostname="surface", kind="Windows PC")
+    watch.leases = [lease("10.7.11.170", asta_dock, source="arp")]
+    watch.names = {"10.7.11.170": "ap-036614123657"}
+    await watch.run()
+    check("every address it had is another device's: parked on its own MAC, address freed",
+          (laptop(), holders("10.7.11.170")), ([wifi], []))
+    # and picked up again the moment it registers anywhere
+    watch.leases = [lease("10.7.11.54", wifi, source="arp")]
+    watch.names = {"10.7.11.54": "surface", "10.7.11.170": "ap-036614123657"}
+    await watch.run()
+    check("…and found again when it's back", laptop(), sorted([wifi, "10.7.11.54"]))
+
+    # a generic name is never followed by name alone
+    watch.names["10.7.11.190"] = "samsung"
+    await watch.run()
+    check("a second 'samsung' registration is not taken for the TV",
+          "10.7.11.190" in fake._clients["Living Room TV"]["ids"], False)
 
 
 async def _no_read():
@@ -561,6 +667,7 @@ async def main():
     await test_reset()
     test_leases()
     await test_follow()
+    await test_dock()
     await test_warnings()
     test_api()
     print(f"\n{len(PASS)} passed, {len(FAIL)} failed")

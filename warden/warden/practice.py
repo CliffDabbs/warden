@@ -476,6 +476,56 @@ def random_number(rng: Optional[random.Random] = None,
     return 357                                        # unreachable in practice
 
 
+# ── spot the ones that are back to front ─────────────────────────────────────
+# The other half of the same skill (2026-11-28). Writing a 5 the right way round and
+# SEEING that a 5 is the wrong way round are different things, and by late November he
+# was writing nearly all of them right. So every other number is now a grid of ten to
+# twenty digits, one to three of them held up to a mirror, and five seconds to tap the
+# ones that are back to front. The grid is drawn from the same glyphs as everything
+# else on the page, and it reaches the browser as strokes that are ALREADY flipped —
+# there is no "mirrored: true" on the wire for a curious child to read.
+
+# Digits that look different in a mirror — everything but 0 and 8.
+MIRRORABLE: tuple[int, ...] = tuple(d for d in sorted(GLYPHS) if d not in SYMMETRIC)
+# How late a tap may land and still count: the clock is the server's, and a request
+# takes a moment to get here.
+MIRROR_GRACE = 0.75
+
+
+def glyph_shown(digit: int, mirrored: bool = False) -> list[list[list[float]]]:
+    """The taught form of `digit` as the grid shows it — flipped about its own middle
+    when `mirrored`, so a reversed 1 is as wide as a 1 and sits where a 1 sits."""
+    strokes = glyph_guide(digit)
+    if mirrored:
+        xs = [x for s in strokes for x, _ in s]
+        lo, hi = min(xs), max(xs)
+        strokes = [[(lo + hi - x, y) for x, y in s] for s in strokes]
+    return [[[round(x, 3), round(y, 3)] for x, y in s] for s in strokes]
+
+
+def mirror_grid(rng: Optional[random.Random] = None, least: int = 10, most: int = 20,
+                max_reversed: int = 3) -> list[tuple[int, bool]]:
+    """(digit, is it reversed?) for every cell of one grid.
+
+    One to `max_reversed` are reversed, and three in four of those are a 2, 3, 5 or 7
+    — the ones he turns round. The rest of the grid leans the same way, so a reversed
+    5 usually has a right-way-round 5 somewhere near it: telling those two apart at a
+    glance is the exercise. 0 and 8 can fill a cell but can never be the answer.
+    """
+    rng = rng or random
+    least = max(2, int(least))
+    n = rng.randint(least, max(least, int(most)))
+    k = rng.randint(1, max(1, min(int(max_reversed), n - 1)))
+    others = [d for d in MIRRORABLE if d not in TARGET_DIGITS]
+    cells: list[tuple[int, bool]] = [
+        (rng.choice(TARGET_DIGITS) if rng.random() < 0.75 else rng.choice(others), True)
+        for _ in range(k)]
+    cells += [(rng.choice(TARGET_DIGITS) if rng.random() < 0.6 else rng.randrange(10), False)
+              for _ in range(n - k)]
+    rng.shuffle(cells)
+    return cells
+
+
 # ── saying what went wrong ───────────────────────────────────────────────────
 # Warden writes the coaching line, not the model. Same digit, same words, every
 # time — a child who is already unsure does not need the phrasing to wander, and a
@@ -720,6 +770,29 @@ class Task:
     tries: int = 0                  # checks so far — the second one always tells him
 
 
+@dataclass
+class MirrorTask:
+    """A grid of digits, some back to front, that he has `seconds` to find them in.
+
+    The clock starts when the grid is SENT (`shown_at`), not when the task is issued:
+    he presses Go when he is ready, and only then do the cells leave the server.
+    """
+    id: str
+    subject: str
+    cells: list[tuple[int, bool]]
+    issued_at: datetime
+    seconds: float
+    shown_at: Optional[float] = None       # time.monotonic() when the grid was sent
+    found: set = field(default_factory=set)
+
+    @property
+    def reversed_at(self) -> list[int]:
+        return [i for i, (_d, m) in enumerate(self.cells) if m]
+
+
+WRITE, MIRROR = "write", "mirror"
+
+
 class PracticeService:
     """Issues numbers, judges what comes back, keeps the score.
 
@@ -733,6 +806,7 @@ class PracticeService:
         self.ctx = ctx
         self.claude = ClaudeDigitJudge(ctx)
         self._tasks: dict[str, Task] = {}
+        self._mirrors: dict[str, MirrorTask] = {}
         self._recent: dict[str, list[int]] = {}
         self._midnight: Optional[asyncio.Task] = None
 
@@ -750,14 +824,41 @@ class PracticeService:
         return datetime.now(self._tz()).date().isoformat()
 
     # ── issuing ──────────────────────────────────────────────────────────────
+    def _mirror_cfg(self):
+        return getattr(getattr(self.ctx.config, "practice", None), "mirror", None)
+
+    def next_kind(self, subject: str) -> str:
+        """Which exercise comes next: they take turns. Writing a number, then spotting
+        the back-to-front ones, by how many he has got right today — so one he gets
+        wrong comes round again as the same kind, and the day's five are write, spot,
+        write, spot, write."""
+        m = self._mirror_cfg()
+        if m is None or not m.enabled:
+            return WRITE
+        return MIRROR if self.day_stats(subject)["right"] % 2 else WRITE
+
     def next_task(self, subject: str) -> dict[str, Any]:
         now = datetime.now(self._tz())
-        for tid, t in [(k, v) for k, v in self._tasks.items()
-                       if now - v.issued_at > TASK_TTL]:
-            self._tasks.pop(tid, None)
-        if len(self._tasks) > MAX_OPEN_TASKS:                  # a page left open all day
-            for tid in sorted(self._tasks, key=lambda k: self._tasks[k].issued_at)[:50]:
-                self._tasks.pop(tid, None)
+        for store in (self._tasks, self._mirrors):
+            for tid, t in [(k, v) for k, v in store.items()
+                           if now - v.issued_at > TASK_TTL]:
+                store.pop(tid, None)
+            if len(store) > MAX_OPEN_TASKS:                    # a page left open all day
+                for tid in sorted(store, key=lambda k: store[k].issued_at)[:50]:
+                    store.pop(tid, None)
+
+        if self.next_kind(subject) == MIRROR:
+            m = self._mirror_cfg()
+            t = MirrorTask(id=f"m{int(time.time()*1000):x}-{random.randrange(1<<24):06x}",
+                           subject=subject, issued_at=now,
+                           seconds=max(1.0, float(m.seconds)),
+                           cells=mirror_grid(least=m.min_cells, most=m.max_cells,
+                                             max_reversed=m.max_reversed))
+            self._mirrors[t.id] = t
+            # How many cells and how long — and nothing else. The grid itself is sent
+            # when he presses Go (mirror_start), which is when the clock starts.
+            return {"task_id": t.id, "kind": MIRROR, "cells": len(t.cells),
+                    "seconds": t.seconds, "subject": subject}
 
         recent = self._recent.setdefault(subject, [])
         n = random_number(avoid=recent)
@@ -769,8 +870,72 @@ class PracticeService:
                  digits=[int(c) for c in str(n)], issued_at=now,
                  nudge=random.random() < NUDGE_CHANCE)
         self._tasks[t.id] = t
-        return {"task_id": t.id, "words": t.words, "boxes": len(t.digits),
+        return {"task_id": t.id, "kind": WRITE, "words": t.words, "boxes": len(t.digits),
                 "subject": subject}
+
+    # ── spot the ones that are back to front ─────────────────────────────────
+    def mirror_start(self, task_id: str) -> dict[str, Any]:
+        """Send the grid and start the clock. Once only: a grid that has been seen
+        can't be asked for again, or five seconds would be as long as he liked."""
+        t = self._mirrors.get(task_id)
+        if t is None or t.shown_at is not None:
+            self._mirrors.pop(task_id, None)
+            raise KeyError(task_id)
+        t.shown_at = time.monotonic()
+        return {"task_id": t.id, "seconds": t.seconds,
+                "cells": [glyph_shown(d, m) for d, m in t.cells]}
+
+    async def mirror_tap(self, task_id: str, cell: Optional[int]) -> dict[str, Any]:
+        """One tap on the grid — or, with no cell, the page saying his time ran out.
+
+        The round ends the moment it is decided: a tap on one that is the right way
+        round, the clock running out, or the last reversed one found. Until then a
+        right tap is told only that it was right — not how many are left.
+        """
+        t = self._mirrors.get(task_id)
+        if t is None or t.shown_at is None:
+            raise KeyError(task_id)
+        took = time.monotonic() - t.shown_at
+        want = set(t.reversed_at)
+        if cell is None or cell < 0 or took > t.seconds + MIRROR_GRACE:
+            return await self._mirror_over(t, "time", took, None)
+        if cell >= len(t.cells):
+            raise KeyError(task_id)
+        if cell not in want:
+            return await self._mirror_over(t, "wrong", took, cell)
+        t.found.add(cell)
+        if t.found >= want:
+            return await self._mirror_over(t, "", took, cell)
+        return {"done": False, "right": True, "found": len(t.found)}
+
+    async def _mirror_over(self, t: MirrorTask, why: str, took: float,
+                           cell: Optional[int]) -> dict[str, Any]:
+        """Record the round, say how it went, and show him which ones they were —
+        after a miss that is the lesson, after a pass it costs nothing."""
+        self._mirrors.pop(t.id, None)
+        passed = not why
+        want = t.reversed_at
+        cells = [{"digit": d, "mirrored": m, "found": i in t.found,
+                  "tapped": i == cell and not m} for i, (d, m) in enumerate(t.cells)]
+        ms = int(min(took, 600.0) * 1000)
+        said = (f"spot the back-to-front numbers — {len(want)} of {len(t.cells)}")
+        self.ctx.db.add_practice_attempt(
+            task_id=t.id, try_no=1, day=self.today(), subject=t.subject, number=0,
+            words=said, passed=passed, digits=cells, strokes=None, ms=ms,
+            judged_by="grid", kind=MIRROR)
+        shown = " ".join(f"{d}{'↔' if m else ''}" for d, m in t.cells)
+        how = ("found all of them" if passed else
+               f"ran out of time ({len(t.found)} of {len(want)} found)" if why == "time"
+               else f"tapped a {t.cells[cell][0]} that was the right way round "
+                    f"({len(t.found)} of {len(want)} found)")
+        await self.ctx.audit(
+            f"practice:{t.subject}", "practice.mirror", f"{len(want)} of {len(t.cells)}",
+            f"{how} in {took:.1f}s (allowed {t.seconds:g}s) · {shown}", ok=passed)
+        stats = await self.publish(t.subject)
+        return {"done": True, "passed": passed, "why": why, "reversed": want,
+                "found": sorted(t.found), "tapped": cell if why == "wrong" else None,
+                "digits": [d for d, _m in t.cells],
+                "seconds": round(took, 1), "allowed": t.seconds, "stats": stats}
 
     # ── judging ──────────────────────────────────────────────────────────────
     async def judge(self, task_id: str, boxes: list[dict[str, Any]],

@@ -198,7 +198,9 @@ async function refreshAuth() {
  * the Numbers page is used by a child who has no account, and the server lets this
  * one through. Without the same exception here the gate below would refuse it before
  * it ever left the browser. */
-const PUBLIC_WRITES = new Set(["/practice/attempt", "/practice/check-now"]);
+const PUBLIC_WRITES = new Set(["/practice/attempt", "/practice/check-now",
+                               "/practice/spot", "/practice/spot/new",
+                               "/practice/mirror/start", "/practice/mirror/tap"]);
 
 const API = {
   base: "/api",
@@ -260,6 +262,9 @@ const store = {
   durations: ["2h", "4h", "24h", "forever"],   // unblock windows offered by the API
   busyDevice: null,   // device name mid-request (disables its buttons)
   unblocks: {},       // device -> [{service, until, expires_at}] unblocked by hand
+  timeouts: [],       // a service taken away for a run of days (what, who, until) — /api/state
+  timeoutsFull: null, // GET /api/timeouts (parents): reasons, history, settings
+  timeoutDraft: null, // the "new timeout" form's working values
   devicesPage: null,  // GET /api/devices: devices, to sort, warnings, the watch
   protectionBusy: false,   // re-enable request in flight (protection gate)
   reminders: null,    // GET /reminders payload (school days, events, forms)
@@ -321,6 +326,7 @@ const live = {
     switch (msg.type) {
       case "state":   if (msg.holds !== undefined) store.holds = msg.holds || {};
                       if (msg.unblocks !== undefined) store.unblocks = msg.unblocks || {};
+                      if (msg.timeouts !== undefined) store.timeouts = msg.timeouts || [];
                       applySnapshot(msg.snapshot); break;
       case "signals": upsertSignals(msg.signals || []); if (store.view === "sources") render(); break;
       case "signal":  applySignal(msg.signal); break;
@@ -337,6 +343,7 @@ function applySnapshot(snap) {
   if (!snap) return;
   if (snap.holds !== undefined) store.holds = snap.holds || {};   // /api/state carries them
   if (snap.unblocks !== undefined) store.unblocks = snap.unblocks || {};
+  if (snap.timeouts !== undefined) store.timeouts = snap.timeouts || [];
   store.snapshot = snap;
   updateChrome();
   if (store.view === "dashboard") render();   // dashboard has no text inputs to lose
@@ -697,6 +704,11 @@ function renderDashboard() {
     wrap.append(bar);
   }
 
+  // A service taken away from a child for a run of days — above the switches it
+  // holds shut, so the "blocked" below has its explanation above it.
+  const tb = timeoutsBar();
+  if (tb) wrap.append(tb);
+
   // Managed services live on their own, above the per-group cards, because they are
   // house-wide: stopping one stops it for everybody, not for a group.
   const hs = store.hostServices || [];
@@ -850,6 +862,215 @@ function quickButton(q) {
   return btn;
 }
 
+/* ── timeouts: a service taken away for a run of days ───────────────────────
+ * One service, one child, so many days; nothing opens that switch while it stands
+ * (timeouts.py). Every evening a day without the work adds a day — the work rule's
+ * own verdict says whether it was done. Everyone sees what and until when; the
+ * reason and the record are a parent's (GET /api/timeouts). */
+function fmtDay(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso + "T12:00:00");
+  return isNaN(d) ? iso
+    : d.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" });
+}
+
+function daysWord(n) { return `${n} day${n === 1 ? "" : "s"}`; }
+
+function timeoutsBar() {
+  const list = store.timeouts || [];
+  if (!list.length && !canControl()) return null;
+  const box = h("div", { class: "timeout-bar" },
+    h("div", { class: "timeout-title" }, "Timeouts"),
+    h("div", { class: "timeout-sub" }, list.length
+      ? "A service taken away for a run of days. Nothing switches it on while it stands " +
+        "— not a rule, not a switch here, not a device unblock. Every evening, a day " +
+        "without the work adds a day."
+      : "Take one service away from one child for a run of days. The day's work is " +
+        "still expected: every evening, a day without it adds a day."));
+  const full = new Map((((store.timeoutsFull || {}).timeouts) || []).map((t) => [t.id, t]));
+  for (const t of list) box.append(timeoutRow(t, full.get(t.id)));
+  if (canControl()) box.append(timeoutForm());
+  return box;
+}
+
+function timeoutRow(t, full) {
+  const facts = [`back ${fmtDay(t.until)}`, `${daysWord(t.days_left)} to go`];
+  if (t.extended) facts.push(`${daysWord(t.extended)} added for work not done`);
+  if (t.credited) facts.push(`${daysWord(t.credited)} off for extra pages`);
+  const [todayText, todayCls] = t.today_done === true
+    ? ["today's work is done — nothing is added tonight", "is-ok"]
+    : t.checked_today
+      ? ["today's work wasn't done — a day was added tonight", "is-bad"]
+      : [`today's work isn't done yet — a day is added at ${t.extend_at} without it`, "is-warn"];
+  const meta = h("div", { class: "timeout-meta" },
+    h("div", { class: "timeout-name" }, `${t.service_name} off for ${t.subject_name}`),
+    h("div", { class: "timeout-detail" }, facts.join(" · ")),
+    full && full.reason ? h("div", { class: "timeout-detail" }, `Reason: ${full.reason}`) : null,
+    h("div", { class: `timeout-today ${todayCls}` }, todayText));
+  if (full && (full.history || []).length) {
+    meta.append(h("details", { class: "timeout-history" },
+      h("summary", {}, "What changed, and why"),
+      h("ul", {}, full.history.map((x) => h("li", {},
+        `${fmtDateTime(x.at)} · ` +
+        (x.change > 0 ? `+${daysWord(x.change)}` : x.change < 0 ? `−${daysWord(-x.change)}` : "no change") +
+        ` · ${x.why}` + (x.by === "warden" ? "" : ` (${String(x.by).replace(/^user:/, "")})`))))));
+  }
+  const row = h("div", { class: "timeout-row" },
+    h("div", { class: "timeout-ico", "aria-hidden": "true" }, "⛔"), meta);
+  if (canControl()) {
+    meta.append(timeoutOpenOn(t, full));
+    row.append(h("div", { class: "timeout-actions" },
+      h("button", { class: "btn btn-sm", type: "button", onclick: () => timeoutChange(t.id, 1) }, "+1 day"),
+      h("button", { class: "btn btn-sm", type: "button", onclick: () => timeoutChange(t.id, -1) }, "−1 day"),
+      h("button", { class: "btn btn-sm btn-danger", type: "button", onclick: () => timeoutEnd(t) }, "End now")));
+  }
+  return row;
+}
+
+/* A parent's one door through a timeout: the switch open on ONE device, for 2 hours
+ * or until the 8pm reset — the TV while Luke's out. It is a device unblock made
+ * despite the timeout (POST /devices/unblock, despite: true): it opens the service for
+ * whoever uses that device, and the timeout shuts it again the moment the unblock
+ * ends (its clock, the 8pm reset, Reset, "close it"). The child never sees this. */
+function timeoutOpenOn(t, full) {
+  const box = h("div", { class: "timeout-open" });
+  const open = (full && full.open_on) || [];
+  for (const u of open) {
+    box.append(h("div", { class: "timeout-open-row" },
+      h("span", { class: "badge badge-hold" }, `✋ open on ${u.client}`),
+      h("span", { class: "timeout-detail" },
+        `${untilText(u)} · ${String(u.actor || "").replace(/^user:/, "")} · for anyone using it`),
+      h("button", { class: "btn btn-xs btn-ghost", type: "button",
+                    title: `Shut ${t.service_name} on ${u.client} again now`,
+                    onclick: () => timeoutReblock(t, u.client) }, "close it")));
+  }
+  const devices = (((store.snapshot || {}).groups) || [])
+    .filter((g) => (t.groups || []).includes(g.name))
+    .flatMap((g) => (g.clients || []).filter((c) => c.exists_in_adguard !== false)
+      .map((c) => ({ value: c.name, label: c.name + (c.subject ? ` (${c.subject})` : "") })));
+  if (!devices.length) return open.length ? box : null;
+  const picks = store.timeoutOpenPick || (store.timeoutOpenPick = {});
+  if (!devices.some((d) => d.value === picks[t.id])) picks[t.id] = devices[0].value;
+  const why = (span) => `Open ${t.service_name} on the chosen device ${span} despite ` +
+    `${t.subject_name}'s timeout — for whoever is using it. The timeout shuts it again after.`;
+  box.append(h("div", { class: "timeout-open-form" },
+    h("span", { class: "timeout-form-lbl" }, "Open it for a grown-up on"),
+    sel(picks[t.id], devices, (v) => { picks[t.id] = v; }, { "aria-label": "which device" }),
+    h("button", { class: "btn btn-xs btn-warn", type: "button", title: why("for 2 hours"),
+                  onclick: () => timeoutOpen(t, picks[t.id], "2h") }, "2h"),
+    h("button", { class: "btn btn-xs btn-warn", type: "button", title: why("until the 8pm reset"),
+                  onclick: () => timeoutOpen(t, picks[t.id], "reset") }, "until 8pm"),
+    h("span", { class: "hint" }, "— for whoever uses that device; the timeout shuts it again after")));
+  return box;
+}
+
+async function reloadTimeouts() {
+  await refreshState();
+  if (!canControl()) return;
+  try { store.timeoutsFull = await API.get("/timeouts"); } catch { /* keep what we had */ }
+  render();
+}
+
+async function timeoutOpen(t, client, until) {
+  if (!client) { toast("Pick a device", "warn"); return; }
+  try {
+    await API.post("/devices/unblock", { client, services: [t.service], until, despite: true });
+    toast(`${t.service_name} open on ${client} ${until === "2h" ? "for 2 hours" : "until the 8pm reset"} — for anyone using it`, "ok");
+    await reloadTimeouts();
+  } catch (e) { toast(`Open: ${e.message}`, "error"); }
+}
+
+async function timeoutReblock(t, client) {
+  try {
+    await API.del("/devices/unblock", { client, services: [t.service] });
+    toast(`${t.service_name} on ${client}: shut again`, "ok");
+    await reloadTimeouts();
+  } catch (e) { toast(`Close: ${e.message}`, "error"); }
+}
+
+function timeoutForm() {
+  const cfg = store.config || {};
+  const subjects = cfg.subjects || [];
+  const services = cfg.services || [];
+  const def = ((store.timeoutsFull || {}).config || {}).default_days || 5;
+  const d = store.timeoutDraft || (store.timeoutDraft = {
+    subject: (subjects[0] || {}).id || "", service: (services[0] || {}).id || "",
+    days: def, reason: "" });
+  return h("div", { class: "timeout-form" },
+    h("span", { class: "timeout-form-lbl" }, "New timeout:"),
+    sel(d.subject, subjects.map((s) => ({ value: s.id, label: (s.name || s.id).split(" ")[0] })),
+      (v) => { d.subject = v; }, { "aria-label": "who" }),
+    sel(d.service, services.map((s) => ({ value: s.id, label: s.name || s.id })),
+      (v) => { d.service = v; }, { "aria-label": "which service" }),
+    h("input", { type: "number", min: "1", max: "365", value: d.days, class: "timeout-days",
+                 "aria-label": "how many days", oninput: (e) => { d.days = e.target.value; } }),
+    h("span", { class: "timeout-form-lbl" }, "days"),
+    h("input", { type: "text", class: "timeout-reason", placeholder: "reason (parents see this)",
+                 value: d.reason, maxlength: "300", oninput: (e) => { d.reason = e.target.value; } }),
+    h("button", { class: "btn btn-sm btn-danger", type: "button", onclick: timeoutStart }, "Start"));
+}
+
+function subjName(id) {
+  const s = ((store.config || {}).subjects || []).find((x) => x.id === id);
+  return s ? (s.name || id).split(" ")[0] : id;
+}
+
+async function timeoutStart() {
+  const d = store.timeoutDraft;
+  const days = parseInt(d && d.days, 10);
+  if (!d || !d.subject || !d.service || !(days >= 1)) {
+    toast("Pick who, which service, and how many days", "warn"); return;
+  }
+  if (!confirm(`${svcName(d.service)} off for ${subjName(d.subject)} for ${daysWord(days)}?\n\n` +
+      "Nothing will switch it on until it lifts, and every evening a day without the " +
+      "work adds a day.")) return;
+  try {
+    store.timeoutsFull = await API.post("/timeouts",
+      { subject: d.subject, service: d.service, days, reason: d.reason || "" });
+    store.timeoutDraft = null;
+    toast("Timeout started", "ok");
+    await refreshState();
+  } catch (e) { toast(`Timeout: ${e.message}`, "error"); }
+}
+
+async function timeoutChange(id, days) {
+  try {
+    store.timeoutsFull = await API.post(`/timeouts/${encodeURIComponent(id)}/change`, { days });
+    toast(days > 0 ? "A day added" : "A day taken off", "ok");
+    await refreshState();
+  } catch (e) { toast(`Timeout: ${e.message}`, "error"); }
+}
+
+async function timeoutEnd(t) {
+  if (!confirm(`End ${t.service_name}'s timeout for ${t.subject_name} now?\n\n` +
+      "The switch goes back to whatever the rules last said.")) return;
+  try {
+    store.timeoutsFull = await API.post(`/timeouts/${encodeURIComponent(t.id)}/end`, {});
+    toast("Timeout ended", "ok");
+    await refreshState();
+  } catch (e) { toast(`Timeout: ${e.message}`, "error"); }
+}
+
+/** For the child's strip: what is off, until when, and what tonight does about it. */
+function timeoutBanner(list) {
+  if (!list || !list.length) return null;
+  return h("div", { class: "today-timeouts" }, list.map((t) => {
+    const tonight = t.today_done === true
+      ? "Today's work is done — nothing gets added tonight."
+      : t.checked_today
+        ? "Today's work wasn't done, so a day was added."
+        : "Do today's work, or tonight adds another day.";
+    const sofar = (t.extended
+      ? ` ${daysWord(t.extended)} ${t.extended === 1 ? "has" : "have"} been added so far.` : "")
+      + (t.credited ? ` ${daysWord(t.credited)} taken off for extra pages.` : "");
+    return h("div", { class: "today-timeout" },
+      h("div", { class: "today-timeout-head" },
+        `${t.service_name} is off until ${fmtDay(t.until)}`,
+        h("span", { class: "today-timeout-left" }, `${daysWord(t.days_left)} to go`)),
+      h("div", { class: "today-timeout-sub" }, tonight + sofar));
+  }));
+}
+
 function groupCard(g) {
   const card = h("div", { class: "card" });
   card.append(h("div", { class: "card-head" },
@@ -869,10 +1090,17 @@ function groupCard(g) {
     const mixed = !!svc.mixed;
     const on = !mixed && svc.state === "allowed";
     const hold = store.holds && store.holds[`${g.name}/${svc.id}`];
+    // a timeout holds this switch shut: the toggle is shown but can't open it
+    const tmo = (store.timeouts || []).find((t) => t.service === svc.id
+      && (t.groups || []).includes(g.name));
     body.append(h("div", { class: "svc-row" },
       h("span", { class: "svc-ico" }, icon(svc.icon)),
       h("span", { class: "svc-name" }, svc.name || svc.id),
-      hold ? h("span", {
+      tmo ? h("span", {
+        class: "badge badge-timeout",
+        title: `${tmo.subject_name}'s timeout — nothing switches this on until ${fmtDay(tmo.until)}`,
+      }, `⛔ timeout · ${tmo.subject_name}`) : null,
+      hold && !tmo ? h("span", {
         class: "badge badge-hold",
         title: "Set by hand — rules leave this alone until the next scheduled reset (the 8pm switchoff)",
       }, "✋ manual") : null,
@@ -884,7 +1112,7 @@ function groupCard(g) {
              ((svc.blocked_on || []).length === 1 ? "" : "s"))
         : h("span", { class: "svc-state " + (on ? "on" : "off") }, on ? "allowed" : "blocked"),
       toggle({
-        checked: on, label: `${svc.name || svc.id} for ${g.name}`,
+        checked: on, label: `${svc.name || svc.id} for ${g.name}`, disabled: !!tmo,
         onchange: (checked) => setService(g.name, svc.id, checked),
       }),
     ));
@@ -2376,9 +2604,17 @@ async function devicesCall(name, fn, ok) {
   finally { store.busyDevice = null; await loadView("devices"); }
 }
 
-const doUnblock = (client, services, until) => devicesCall(client,
-  () => API.post("/devices/unblock", { client, services, until }),
-  `${services.length ? services.map(svcName).join(", ") : "Everything"} on ${client}: unblocked ${until === "2h" ? "for 2 hours" : "until the 8pm reset"}`);
+// `despite`: open a switch a timeout holds, on this one device — named services only;
+// the server leaves a timeout's switch out of "Everything" regardless
+const doUnblock = (client, services, until, despite = false) => devicesCall(client,
+  () => API.post("/devices/unblock", { client, services, until, despite }),
+  `${services.length ? services.map(svcName).join(", ") : "Everything"} on ${client}: unblocked ${until === "2h" ? "for 2 hours" : "until the 8pm reset"}` +
+  (despite ? " — despite the timeout, for anyone using it" : ""));
+
+/** The timeout holding this service shut in this device's group, if any. */
+function timeoutOn(group, service) {
+  return (store.timeouts || []).find((t) => t.service === service && (t.groups || []).includes(group));
+}
 const doReblock = (client, services) => devicesCall(client,
   () => API.del("/devices/unblock", { client, services }),
   `${client}: back in line with its group`);
@@ -2485,18 +2721,26 @@ function deviceCard(d, P) {
   for (const s of services) {
     const isBlocked = (d.blocked_services || []).includes(s.id);
     const u = mine[s.id];
+    const tmo = timeoutOn(d.group, s.id);
     const acts = [];
     if (u) {
-      acts.push(h("span", { class: "badge badge-hold", title: `by ${(u.actor || "").replace(/^user:/, "")}` }, `✋ ${untilText(u)}`));
+      acts.push(h("span", { class: "badge badge-hold", title: `by ${(u.actor || "").replace(/^user:/, "")}` },
+        `✋ ${untilText(u)}` + (u.despite && tmo ? ` · despite ${tmo.subject_name}'s timeout` : "")));
       acts.push(h("button", { class: "btn btn-xs btn-ghost", type: "button", disabled: busy,
         onclick: () => doReblock(d.name, [s.id]) }, "re-block"));
     } else if (isBlocked) {
-      acts.push(h("button", { class: "btn btn-xs", type: "button", disabled: busy,
-        title: `Unblock ${s.name} on ${d.name} until the 8pm switch-off`,
-        onclick: () => doUnblock(d.name, [s.id], "reset") }, "until 8pm"));
-      acts.push(h("button", { class: "btn btn-xs", type: "button", disabled: busy,
-        title: `Unblock ${s.name} on ${d.name} for 2 hours`,
-        onclick: () => doUnblock(d.name, [s.id], "2h") }, "2h"));
+      // a timeout holds it: the buttons still work, by name, and say what they do —
+      // open it on THIS device for whoever uses it; "Everything" below leaves it out
+      if (tmo) acts.push(h("span", { class: "badge badge-timeout",
+        title: `${tmo.subject_name}'s timeout until ${fmtDay(tmo.until)}. Opening it here opens it for whoever uses ${d.name}; the timeout shuts it again after.` },
+        `⛔ timeout · ${tmo.subject_name}`));
+      const spite = tmo ? ` despite ${tmo.subject_name}'s timeout — for whoever is using it` : "";
+      acts.push(h("button", { class: "btn btn-xs" + (tmo ? " btn-warn" : ""), type: "button", disabled: busy,
+        title: `Unblock ${s.name} on ${d.name} until the 8pm switch-off${spite}`,
+        onclick: () => doUnblock(d.name, [s.id], "reset", !!tmo) }, "until 8pm"));
+      acts.push(h("button", { class: "btn btn-xs" + (tmo ? " btn-warn" : ""), type: "button", disabled: busy,
+        title: `Unblock ${s.name} on ${d.name} for 2 hours${spite}`,
+        onclick: () => doUnblock(d.name, [s.id], "2h", !!tmo) }, "2h"));
     }
     rows.append(h("div", { class: "svc-cell" + (u ? " is-hand" : "") },
       h("span", { class: "svc-ico" }, icon(s.icon)),
@@ -3210,9 +3454,16 @@ async function newTask() {
   P.result = null;
   P.checking = false;
   clearTimeout(P.advance);
+  mirrorStop();
+  P.mirror = null;
   try {
     P.task = await API.get("/practice/next");
-    P.boxes = Array.from({ length: P.task.boxes }, () => ({ strokes: [] }));
+    if (P.task.kind === "mirror") {
+      P.boxes = [];
+      P.mirror = { phase: "ready", cells: [], found: new Set(), result: null };
+    } else {
+      P.boxes = Array.from({ length: P.task.boxes }, () => ({ strokes: [] }));
+    }
     P.startedAt = Date.now();
   } catch (e) {
     toast(`Could not get a number: ${e.message}`, "error");
@@ -3229,6 +3480,13 @@ function renderNumbers() {
   wrap.append(h("div", { id: "today-mount" }, todayStrip(P.today)));
 
   if (!P.task) { wrap.append(loading()); return wrap; }
+
+  // Every other one is a grid of digits to spot the back-to-front ones in.
+  if (P.task.kind === "mirror") {
+    wrap.append(mirrorCard(P));
+    if (canControl()) wrap.append(h("div", { id: "hw-admin-mount" }, handwritingAdmin()));
+    return wrap;
+  }
 
   const size = padSize(P.task.boxes);
   const res = P.result;
@@ -3276,19 +3534,212 @@ function renderNumbers() {
   return wrap;
 }
 
-/* ── today's three ──────────────────────────────────────────────────────────
- * Atom, the numbers and the handwriting page: screens wait for all three. The
- * scanned page is the one that most needs saying out loud — a scanner gives no
- * answer, so without this he scans a page with no date on it and simply finds that
- * nothing happens. The strip is a guide; whether screens come on is the rule's call. */
+/* ── spot the ones that are back to front ───────────────────────────────────
+ * The other half of the same skill: not writing a 5 the right way round, but SEEING
+ * that one is the wrong way round. A grid of ten to twenty digits, one to three of
+ * them back to front, and a few seconds to tap those. It takes turns with writing a
+ * number, and one found counts towards the day's numbers just like one written.
+ *
+ * The grid arrives only when he presses Go — that is when the server starts its
+ * clock — and as strokes that are already flipped: nothing here knows which ones are
+ * reversed until the round is over. Every tap goes to the server, which answers
+ * "right, keep going", or ends the round. The bar across the top is only a picture of
+ * the server's clock; when it empties the page says so and the server decides. */
+const MIRROR_CELL = { w: 74, h: 96 };
+
+function mirrorStop() {
+  const M = store.practice && store.practice.mirror;
+  if (M && M.timer) { clearTimeout(M.timer); M.timer = 0; }
+}
+
+function mirrorCard(P) {
+  const M = P.mirror || { phase: "ready" };
+  const t = P.task;
+  const secs = `${t.seconds} second${t.seconds === 1 ? "" : "s"}`;
+  const card = h("div", { class: "card pad-card mirror-card" });
+  if (M.phase === "ready") {
+    card.append(h("div", { class: "pad-prompt" },
+      h("div", { class: "pad-ask" }, "Spot the back-to-front numbers"),
+      h("div", { class: "mirror-how" },
+        `${t.cells} numbers are coming. Some of them are back to front. `
+        + `Tap every one that is — you have ${secs}.`)));
+    card.append(h("div", { class: "pad-actions" },
+      h("button", { class: "btn btn-primary btn-lg", "data-ro": "", disabled: !!M.busy,
+                    onclick: mirrorGo }, M.busy ? "Ready…" : "Go!")));
+    return card;
+  }
+  const res = M.result;
+  const live = M.phase === "live";
+  card.append(h("div", { class: "pad-prompt" },
+    h("div", { class: "pad-ask" }, live ? "Tap the ones that are back to front" : "Spot the back-to-front numbers")));
+  if (live) {
+    card.append(h("div", { class: "mirror-clock" },
+      // from where the clock really is, so a re-render mid-round can't wind it back
+      h("div", { class: "mirror-clock-fill", style: `animation-duration:${t.seconds}s;`
+        + `animation-delay:-${Math.max(0, (Date.now() - (M.startedAt || Date.now())) / 1000).toFixed(2)}s` })));
+  }
+  const back = new Set((res && res.reversed) || []);
+  const grid = h("div", { class: "mirror-grid" + (live ? " is-live" : "") });
+  M.cells.forEach((strokes, i) => {
+    const found = M.found.has(i);
+    const cls = "mirror-cell"
+      + (found ? " is-found" : "")
+      + (res && back.has(i) && !found ? " is-missed" : "")
+      + (res && res.tapped === i ? " is-wrong" : "");
+    grid.append(h("button", {
+      type: "button", class: cls, "data-ro": "", "data-cell": String(i), disabled: !live,
+      "aria-label": `number ${i + 1}`,
+      onpointerdown: (e) => { e.preventDefault(); mirrorTap(i, e.currentTarget); },
+    }, mirrorGlyph(strokes),
+       res && back.has(i) ? h("span", { class: "mirror-tag" }, "back to front") : null));
+  });
+  card.append(grid);
+  if (res) card.append(mirrorVerdict(res));
+  return card;
+}
+
+/** One digit of the grid, drawn from the server's strokes (a unit box, height 1). */
+function mirrorGlyph(strokes) {
+  const { w: W, h: H } = MIRROR_CELL;
+  const dpr = Math.min(3, window.devicePixelRatio || 1);
+  const cv = h("canvas", { class: "mirror-canvas", width: Math.round(W * dpr),
+                           height: Math.round(H * dpr), style: `width:${W}px;height:${H}px` });
+  const ctx = cv.getContext("2d");
+  if (!ctx || !strokes || !strokes.length) return cv;
+  ctx.scale(dpr, dpr);
+  const xs = strokes.flat().map((p) => p[0]);
+  const lo = Math.min(...xs), hi = Math.max(...xs);
+  const pad = 14, sc = H - pad * 2;
+  const off = (W - (hi - lo) * sc) / 2 - lo * sc;      // centred, whatever its width
+  ctx.strokeStyle = "#e7eaf2";
+  ctx.lineWidth = 6; ctx.lineCap = "round"; ctx.lineJoin = "round";
+  for (const s of strokes) {
+    if (!s.length) continue;
+    ctx.beginPath();
+    ctx.moveTo(off + s[0][0] * sc, pad + s[0][1] * sc);
+    for (let i = 1; i < s.length; i++) ctx.lineTo(off + s[i][0] * sc, pad + s[i][1] * sc);
+    ctx.stroke();
+  }
+  return cv;
+}
+
+async function mirrorGo() {
+  const P = padState(), M = P.mirror;
+  if (!M || M.busy || M.phase !== "ready") return;
+  M.busy = true;
+  render();
+  try {
+    const g = await API.post("/practice/mirror/start", { task_id: P.task.task_id });
+    M.cells = g.cells;
+    M.phase = "live";
+    M.startedAt = Date.now();
+    M.busy = false;
+    // the page's own clock: a moment longer than the server's, so the last honest tap
+    // is never cut off by the picture of the clock rather than the clock
+    M.timer = setTimeout(() => mirrorTap(null), g.seconds * 1000 + 250);
+    render();
+    // five seconds is no time to go looking for the grid: bring it into view at once
+    const card = $(".mirror-card");
+    if (card && typeof card.scrollIntoView === "function") card.scrollIntoView({ block: "center" });
+  } catch (e) {
+    M.busy = false;
+    await newTask();
+    render();
+    if (e.status !== 409) toast(`Could not start that: ${e.message}`, "error");
+  }
+}
+
+/** A tap on cell `i` — or, with no cell, the clock running out. */
+async function mirrorTap(i, el) {
+  const P = padState(), M = P.mirror;
+  if (!M || M.phase !== "live" || (i != null && M.found.has(i))) return;
+  if (i != null && M.asking) { (M.queue = M.queue || []).push([i, el]); return; }
+  M.asking = true;
+  try {
+    const r = await API.post("/practice/mirror/tap", { task_id: P.task.task_id, cell: i });
+    if (P.mirror !== M) return;                       // a new round started meanwhile
+    if (!r.done) {
+      // right, and more to find: mark it in place — a re-render would restart the clock
+      M.found.add(i);
+      if (el && el.classList) el.classList.add("is-found");
+    } else {
+      mirrorStop();
+      (r.found || []).forEach((x) => M.found.add(x));
+      M.phase = "over";
+      M.result = r;
+      M.queue = [];
+      P.stats = r.stats || P.stats;
+      render();
+      loadToday().then(paintToday);
+      if (r.passed) P.advance = setTimeout(() => {
+        if (store.view === "numbers") nextNumber();
+      }, 2200);
+    }
+  } catch (e) {
+    if (M.phase !== "live") return;                   // already decided by another tap
+    mirrorStop();
+    if (P.mirror === M) {
+      await newTask();
+      render();
+      toast(e.status === 409 ? "Here's a fresh one" : `Could not check that: ${e.message}`,
+            e.status === 409 ? "warn" : "error");
+    }
+  } finally {
+    M.asking = false;
+    const next = M.phase === "live" && (M.queue || []).shift();
+    if (next) mirrorTap(next[0], next[1]);
+  }
+}
+
+function mirrorVerdict(res) {
+  const n = res.reversed.length;
+  const all = n === 1 ? "it" : n === 2 ? "both of them" : `all ${n}`;
+  const head = res.passed ? `Yes! You found ${all} in ${res.seconds} seconds`
+    : res.why === "time" ? "Out of time!"
+    : `That ${res.digits[res.tapped]} was the right way round`;
+  const sub = res.passed ? null
+    : res.why === "time"
+      ? `You found ${res.found.length} of the ${n} in ${res.allowed} seconds. `
+        + "The ones you missed are marked — have a look, then try a new set."
+      : `The ${n === 1 ? "one that was" : `${n} that were`} back to front ${n === 1 ? "is" : "are"} marked. `
+        + "Look at which way each one faces, then try a new set.";
+  return h("div", { class: "pad-verdict " + (res.passed ? "is-ok" : "is-bad") },
+    h("div", { class: "pad-headline" }, head),
+    sub ? h("div", { class: "mirror-sub" }, sub) : null,
+    h("div", { class: "pad-actions" },
+      h("button", { class: "btn btn-primary btn-lg", "data-ro": "", onclick: nextNumber },
+        res.passed ? "Next" : "Try again")));
+}
+
+/* ── today's four ───────────────────────────────────────────────────────────
+ * Atom, the numbers, the mistakes in today's passage and the handwriting page:
+ * screens wait for all of them. The scanned page is the one that most needs saying
+ * out loud — a scanner gives no answer, so without this he scans a page with no date
+ * on it and simply finds that nothing happens. The strip is a guide; whether screens
+ * come on is the rule's call. */
 function todayStrip(t) {
   if (!t) return null;
   const a = t.atom || {}, n = t.numbers || {}, w = t.handwriting;
+  const s = w && w.spot;
   const items = [
     todayItem("Atom", a.done == null ? "no news from Atom yet"
       : `${a.completed ?? 0} of ${a.due ?? 0} islands today`, a.done),
     todayItem("Numbers", `${n.right ?? 0} of ${n.target ?? 10} right`, n.done),
   ];
+  // Every day, even when the page isn't: the tick is any passage finished today.
+  const sOk = s ? s.sets_done > 0 : true;
+  if (s) {
+    const ct = s.compound_total;
+    const text = s.sets_done > 1 ? `all found — ${s.sets_done} passages`
+      : s.sets_done ? "all found"
+      : s.stage === "compounds"
+        ? (s.last ? `${s.last.found} of ${ct} compound words` : `now find the ${ct} compound words`)
+      : s.stage === "challenge"
+        ? `mistakes found — now ${((s.challenge || {}).label || "the challenge").toLowerCase()}`
+      : s.last ? `${s.last.found} of ${s.total} mistakes found`
+      : `find the ${s.total} mistakes`;
+    items.push(todayItem("Spotting", text, sOk, !sOk && s.checks > 0));
+  }
   // The page is every other day (handwriting.every_days): "up to date" is a page today,
   // or a day off because yesterday's counted. Saying when the next one is due is what
   // makes a day off feel earned rather than forgotten.
@@ -3301,12 +3752,18 @@ function todayStrip(t) {
       : (w.problem || "not scanned yet");
     items.push(todayItem("Writing page", text, wOk, !wOk && w.pages > 0));
   }
-  const all = a.done && n.done && wOk;
+  const all = a.done && n.done && wOk && sOk;
   const box = h("div", { class: "today" + (all ? " is-done" : "") },
+    // a service taken away for a run of days: first thing on the page, before the
+    // four, because it is why doing them matters tonight
+    timeoutBanner(t.timeouts),
     h("div", { class: "today-strip" }, items));
-  if (all) box.append(h("div", { class: "today-all" }, "All three done!"));
+  if (all) box.append(h("div", { class: "today-all" }, s ? "All four done!" : "All three done!"));
   if (w && w.done && w.answer_mark) box.append(answerLine(w));
-  if (w && w.passage && !w.done) {
+  if (w && w.done) { const nl = neatLine(w.neatness); if (nl) box.append(nl); }
+  if (s) {
+    box.append(spotPanel(w, s));
+  } else if (w && w.passage && !w.done) {
     box.append(h("div", { class: "today-passage" },
       h("div", { class: "today-passage-lbl" }, (w.due ?? true)
         ? "Today's writing — copy this out, with the date at the top"
@@ -3317,9 +3774,371 @@ function todayStrip(t) {
           "Then answer this underneath — start with \u201cAnswer:\u201d"),
         h("div", { class: "today-question-text" }, w.question)) : null));
   }
+  // the A4 page for a day off a timeout, while one stands (or he's tried one today)
+  if (w) { const ex = extraPanel(w.extra); if (ex) box.append(ex); }
   const chk = checkPanel(t.check);
   if (chk) box.append(chk);
   return box;
+}
+
+/* ── extra credit: an A4 page for a day off a timeout ───────────────────────
+ * While a timeout stands, a longer passage he can copy out for a day off it. It
+ * counts only if Warden can read 95% of it back; he scans it like any other page and
+ * Warden tells which passage it is. A page that falls short leaves the same passage
+ * up to try again; one that earns the day brings the next. */
+function extraPanel(x) {
+  if (!x || !(x.offered || (x.today && x.today.pages))) return null;
+  const pct = (v) => `${Math.round((v || 0) * 100)}%`;
+  const need = pct(x.need);
+  const svcs = (x.for || []).map((f) => svcName(f.service)).join(" and ");
+  const what = svcs ? `${svcs} timeout` : "timeout";
+  const days = daysWord(x.days_off || 1);
+  const earned = (x.today && x.today.earned) || 0;
+  const last = x.today && x.today.last;
+  const box = h("div", { class: "today-passage today-extra" });
+  if (earned) {
+    box.append(h("div", { class: "spot-done" }, `Extra page done — ${days} off your ${what}!`));
+    box.append(h("div", { class: "today-extra-sub" },
+      (last && last.earned && last.legibility != null ? `Warden read ${pct(last.legibility)} of it. ` : "")
+      + (earned >= (x.per_day || 1) ? "That's today's — another tomorrow, if you like." : "")));
+  }
+  if (x.offered && earned < (x.per_day || 1)) {
+    box.append(h("div", { class: "today-passage-lbl" }, `Extra credit — ${days} off your ${what}`));
+    box.append(h("div", { class: "today-extra-sub" },
+      `Copy this whole page out, as neatly as you can, with the date at the top, and scan it. `
+      + `Warden has to be able to read ${need} of it.`));
+    if (last && !last.earned) {
+      box.append(h("div", { class: "today-extra-last" }, last.status === "accepted"
+        ? `Your last page: Warden could read ${pct(last.legibility)} of it — ${need} is needed. `
+          + "Have another go at the same passage, slowly and neatly."
+        : `Your last page didn't count: ${last.problem || "Warden couldn't decide — a grown-up will look."}`));
+    }
+    box.append(h("div", { class: "today-passage-text today-extra-text" }, x.passage));
+    box.append(h("div", { class: "today-extra-sub" }, `${x.words} words — about a side of A4.`));
+  }
+  return box;
+}
+
+/* ── spot the mistakes ──────────────────────────────────────────────────────
+ * Every day: a passage with capital-letter and punctuation mistakes put in. He taps
+ * the words he thinks are wrong and presses Check; the server, which alone knows
+ * where they are, says how many he found and how many he marked are fine — never
+ * which. A check that finds at least half earns a clue: the kinds still to find, and
+ * after a few checks the sentence that still has one, shaded. Once he has
+ * them all he sees the fixes, and the passage the right way round to copy. "Another
+ * passage" is his any time: more practice never undoes the day's tick. */
+function spotPanel(w, s) {
+  const P = padState();
+  const stage = s.stage || (s.done ? "done" : "mistakes");
+  const key = `${s.day}:${s.k}:${stage}`;
+  if (P.spotKey !== key) {        // a new passage, step or day: start from his last check
+    P.spotKey = key;
+    P.spotMarks = new Set(s.marked || []);
+    // a challenge answered by choosing or ordering keeps a list, not a set of words
+    P.spotPicks = [...(s.marked || [])];
+    P.spotResult = null;
+  }
+  const writing = !!(w.due && !w.done);    // a page still to do today
+  const busy = !!P.spotBusy;
+  const box = h("div", { class: "today-passage today-spot" });
+  const another = h("button", { class: "btn btn-ghost", "data-ro": "", disabled: busy,
+                                onclick: spotNew },
+    P.spotBusy === "new" ? "Finding another…" : "Another passage");
+  const mistakesFound = () => {
+    const mc = s.mistake_checks ?? s.checks;
+    box.append(h("div", { class: "spot-done" },
+      mc === 1 ? "You found all the mistakes — first go!" : "You found all the mistakes!"));
+    box.append(h("ul", { class: "spot-fixes" }, (s.fixes || []).map((f) => h("li", {},
+      h("span", { class: "spot-wrong" }, f.wrong), " → ", h("strong", {}, f.right),
+      h("span", { class: "spot-why" }, ` — ${f.why}`)))));
+  };
+
+  if (stage === "challenge" && s.challenge) {
+    mistakesFound();
+    box.append(challengePanel(s, busy));
+    box.append(h("div", { class: "spot-actions" },
+      h("button", { class: "btn btn-primary", "data-ro": "", disabled: busy, onclick: spotCheck },
+        P.spotBusy === "check" ? "Checking…" : "Check"),
+      another));
+    return box;
+  }
+
+  if (stage !== "done") {
+    const compounds = stage === "compounds";
+    const total = compounds ? s.compound_total : s.total;
+    if (compounds) {
+      mistakesFound();
+      box.append(h("div", { class: "today-passage-lbl spot-copy-lbl" },
+        `Now find the ${total} compound word${total > 1 ? "s" : ""} — two whole words `
+        + `joined into one, like ${compoundExample(s.shown)}. Tap them, then press Check.`));
+    } else {
+      // How many — and nothing about what they are (Cliff, 2026-11-08). What's still
+      // missing is the hint after a check (spotFeedback).
+      box.append(h("div", { class: "today-passage-lbl" },
+        `There are ${total} mistakes to find. Tap each word that's wrong, then press Check.`));
+    }
+    const hint = s.hint || [];
+    const inHint = (i) => hint.some(([lo, hi]) => i >= lo && i <= hi);
+    box.append(h("div", { class: "spot-words" }, s.shown.map((word, i) => [h("button", {
+      type: "button", "data-ro": "", disabled: busy,
+      class: "spot-word" + (P.spotMarks.has(i) ? " is-marked" : "") + (inHint(i) ? " is-hint" : ""),
+      "aria-pressed": P.spotMarks.has(i) ? "true" : "false",
+      onclick: () => {
+        if (P.spotMarks.has(i)) P.spotMarks.delete(i); else P.spotMarks.add(i);
+        P.spotResult = null;
+        paintToday();
+      },
+    }, word), " "])));
+    const fb = spotFeedback(s, P.spotResult, total, compounds);
+    if (fb) box.append(fb);
+    box.append(h("div", { class: "spot-actions" },
+      h("button", { class: "btn btn-primary", "data-ro": "", disabled: busy, onclick: spotCheck },
+        P.spotBusy === "check" ? "Checking…" : "Check"),
+      another));
+    return box;
+  }
+
+  mistakesFound();
+  const comps = s.compounds || [];
+  if (comps.length) {
+    box.append(h("div", { class: "spot-done spot-done-2" },
+      s.compound_checks === 1 ? "And all the compound words — first go!" : "And all the compound words!"));
+    box.append(h("ul", { class: "spot-fixes" }, comps.map((c) => h("li", {},
+      h("strong", {}, c.word), " = ", c.parts.join(" + ")))));
+  }
+  if (s.challenge && s.challenge.answers) box.append(challengeDone(s));
+  const fixed = new Set((s.fixes || []).map((f) => f.i));
+  const joined = new Set(comps.flatMap((c) => c.at || [c.i]));
+  const neat = w.neatness && w.neatness.decides
+    ? ` Write it neatly — it needs ${outOf20(w.neatness.need)} for neatness to count.` : "";
+  box.append(h("div", { class: "today-passage-lbl spot-copy-lbl" }, writing
+    ? "Now copy it out — the right way — with the date at the top." + neat
+    : w.done ? "Your page is done — copy this one out too if you like"
+    : "No page needed today — but copy it out if you like, and your next one moves along a day"));
+  box.append(h("div", { class: "today-passage-text" }, (s.text || "").split(/\s+/).map((word, i) =>
+    [fixed.has(i) ? h("mark", { class: "spot-fixed" }, word)
+      : joined.has(i) ? h("span", { class: "spot-compound" }, word) : word, " "])));
+  if (w.question) {
+    box.append(h("div", { class: "today-question" },
+      h("div", { class: "today-passage-lbl" },
+        "Then answer this underneath — start with “Answer:”"),
+      h("div", { class: "today-question-text" }, w.question)));
+  }
+  box.append(h("div", { class: "spot-actions" }, another));
+  return box;
+}
+
+/* ── the day's challenge ────────────────────────────────────────────────────
+ * The step after the mistakes: a different kind each day, from the ones Atom says he
+ * finds hardest (challenge.py). Three ways of answering — tapping words in the
+ * passage, choosing one answer per question, putting jumbled words in order — and in
+ * all three the server alone knows the answers until he has them. */
+function challengePanel(s, busy) {
+  const P = padState();
+  const c = s.challenge;
+  const box = h("div", { class: "challenge" });
+  box.append(h("div", { class: "today-passage-lbl spot-copy-lbl" }, `Now: ${c.label}`));
+  box.append(h("div", { class: "challenge-prompt" }, c.prompt));
+  const repaint = () => { P.spotResult = null; paintToday(); };
+
+  if (c.mech === "tap") {
+    if ((c.clues || []).length) {
+      box.append(h("ul", { class: "challenge-clues" }, c.clues.map((x) => h("li", {}, x))));
+    }
+    const hint = s.hint || [];
+    const inHint = (i) => hint.some(([lo, hi]) => i >= lo && i <= hi);
+    box.append(h("div", { class: "spot-words" }, (s.shown || []).map((word, i) => [h("button", {
+      type: "button", "data-ro": "", disabled: busy,
+      class: "spot-word" + (P.spotMarks.has(i) ? " is-marked" : "") + (inHint(i) ? " is-hint" : ""),
+      "aria-pressed": P.spotMarks.has(i) ? "true" : "false",
+      onclick: () => {
+        if (P.spotMarks.has(i)) P.spotMarks.delete(i); else P.spotMarks.add(i);
+        repaint();
+      },
+    }, word), " "])));
+  } else if (c.mech === "choice") {
+    if ((s.shown || []).length) {
+      box.append(h("div", { class: "today-passage-text challenge-passage" }, s.shown.join(" ")));
+    }
+    if (c.aid) box.append(h("div", { class: "challenge-aid" }, c.aid));
+    const wrong = new Set(c.wrong || []);
+    (c.questions || []).forEach((q, qi) => {
+      const picked = P.spotPicks[qi] ?? -1;
+      box.append(h("div", { class: "challenge-q" + (wrong.has(qi) ? " is-hint" : "") },
+        h("div", { class: "challenge-q-text" }, `${qi + 1}. ${q.q}`),
+        h("div", { class: "challenge-options" }, q.options.map((o, oi) => h("button", {
+          type: "button", "data-ro": "", disabled: busy,
+          class: "challenge-option" + (picked === oi ? " is-picked" : ""),
+          "aria-pressed": picked === oi ? "true" : "false",
+          onclick: () => {
+            const n = (c.questions || []).length;
+            P.spotPicks = Array.from({ length: n }, (_, k) => P.spotPicks[k] ?? -1);
+            P.spotPicks[qi] = picked === oi ? -1 : oi;
+            repaint();
+          },
+        }, o)))));
+    });
+  } else {                                        // order: build the sentence
+    const words = c.words || [];
+    const used = new Set(P.spotPicks);
+    box.append(h("div", { class: "challenge-built" + (P.spotPicks.length ? "" : " is-empty") },
+      P.spotPicks.length ? P.spotPicks.map((wi, pos) => h("button", {
+        type: "button", "data-ro": "", disabled: busy, class: "challenge-chip is-placed",
+        title: "Take this word back out",
+        onclick: () => { P.spotPicks.splice(pos, 1); repaint(); },
+      }, words[wi])) : "Tap the words below, in order, to build the sentence here."));
+    box.append(h("div", { class: "challenge-pool" }, words.map((word, wi) => h("button", {
+      type: "button", "data-ro": "", disabled: busy || used.has(wi),
+      class: "challenge-chip" + (used.has(wi) ? " is-used" : ""),
+      onclick: () => { P.spotPicks.push(wi); repaint(); },
+    }, word))));
+    if (P.spotPicks.length) {
+      box.append(h("button", { type: "button", class: "btn btn-ghost btn-sm", "data-ro": "",
+                               disabled: busy, onclick: () => { P.spotPicks = []; repaint(); } },
+        "Start again"));
+    }
+  }
+  const fb = challengeFeedback(s, P.spotResult);
+  if (fb) box.append(fb);
+  return box;
+}
+
+function challengeFeedback(s, res) {
+  const c = s.challenge, total = c.total;
+  let text = "";
+  if (res && res.refused) {
+    text = c.mech === "choice" ? "Tap an answer for each question first."
+      : c.mech === "order" ? "Use every word — tap them all, in order."
+      : res.refused === "too_many" ? `That's a lot of words — there are only ${total} to find.`
+      : "Tap the words you think they are first.";
+  } else if (s.last) {
+    const { found, extra } = s.last;
+    if (c.mech === "choice") {
+      text = `${found} of ${total} right.`
+        + ((c.wrong || []).length ? " Have another look at the yellow one"
+          + (c.wrong.length > 1 ? "s." : ".") : " Which ones aren't? Read it again carefully.");
+    } else if (c.mech === "order") {
+      text = found ? `The first ${found === 1 ? "word is" : `${found} words are`} in the right place. Keep going from there.`
+                   : "Not yet — think about which word starts the sentence.";
+    } else {
+      text = `You found ${found} of the ${total}.`
+        + (extra ? ` ${extra} word${extra > 1 ? "s" : ""} you tapped ${extra > 1 ? "aren't" : "isn't"} right — un-tap ${extra > 1 ? "them" : "it"}.` : "")
+        + ((s.hint || []).length ? " There's still one in the yellow part." : found < total ? " Keep looking!" : "");
+    }
+  }
+  return text ? h("div", { class: "spot-feedback" }, text) : null;
+}
+
+/** The challenge once it's done: what it was, and each answer with its why. */
+function challengeDone(s) {
+  const c = s.challenge;
+  const first = s.challenge_checks === 1;
+  return h("div", {},
+    h("div", { class: "spot-done spot-done-2" }, `And ${c.label.toLowerCase()} — ${first ? "first go!" : "done!"}`),
+    h("ul", { class: "spot-fixes" }, (c.answers || []).map((a) => h("li", {},
+      a.q ? [h("span", { class: "spot-why" }, `${a.q} `), "→ "] : null,
+      h("strong", {}, a.answer),
+      a.why ? h("span", { class: "spot-why" }, ` — ${a.why}`) : null))));
+}
+
+function outOf20(v) {
+  const x = Math.round((v || 0) * 200) / 10;
+  return `${x} out of 20`;
+}
+
+/** How neatly his last page was written, on his strip: the score, the bar, and the
+ *  one thing to work on. A page that fell short already says so as its problem. */
+function neatLine(n) {
+  const l = n && n.last;
+  if (!l || !l.counted) return null;
+  const tip = l.score < 0.75 && l.tip ? ` Next time: ${l.tip}` : "";
+  return h("div", { class: "today-answer" + (l.score >= 0.75 ? " is-right" : "") },
+    `Neatness: ${outOf20(l.score)}` + (n.decides ? ` (it needs ${outOf20(n.need)}).` : ".") + tip);
+}
+
+const SPOT_KIND = {
+  capital: ["a capital letter", "capital letters"], full_stop: ["a full stop", "full stops"],
+  question_mark: ["a question mark", "question marks"], apostrophe: ["an apostrophe", "apostrophes"],
+  comma: ["a comma in a list", "commas in lists"],
+};
+
+/** "an apostrophe and a comma in a list" — the kinds he still has to find, after a check. */
+function spotMissing(missing) {
+  const parts = Object.entries(missing || {}).filter(([, n]) => n)
+    .map(([k, n]) => n > 1 ? `${n} ${(SPOT_KIND[k] || [k, k])[1]}` : (SPOT_KIND[k] || [k])[0]);
+  return parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`
+                          : parts.join("");
+}
+
+/** An example compound word that isn't in the passage — one that is would be an answer. */
+function compoundExample(words) {
+  const here = new Set((words || []).map((w) => w.toLowerCase().replace(/[^a-z]/g, "")));
+  const pick = [["sun", "flower"], ["foot", "ball"], ["rain", "bow"], ["tooth", "brush"],
+                ["snow", "man"], ["butter", "fly"]].find(([a, b]) => !here.has(a + b));
+  return pick ? `${pick[0]} + ${pick[1]}` : "tooth + brush";
+}
+
+function spotFeedback(s, res, total, compounds) {
+  total = total ?? s.total;
+  const what = compounds ? "compound words" : "mistakes";
+  let text = "";
+  if (res && res.refused === "none") {
+    text = compounds ? "Tap the words you think are compound words first."
+                     : "Tap the words you think have a mistake first.";
+  } else if (res && res.refused === "too_many") {
+    text = `That's a lot of words — there are only ${total} ${what}. Tap just the ones you think they are.`;
+  } else if (s.last) {
+    const { found, extra } = s.last;
+    const fine = extra ? (compounds
+      ? ` ${extra} word${extra > 1 ? "s" : ""} you marked ${extra > 1 ? "aren't" : "isn't"} — un-tap ${extra > 1 ? "them" : "it"}.`
+      : ` ${extra} word${extra > 1 ? "s" : ""} you marked ${extra > 1 ? "are" : "is"} fine — un-tap ${extra > 1 ? "them" : "it"}.`) : "";
+    const still = !compounds && found < total ? spotMissing(s.missing) : "";
+    // a clue is earned by finding at least half (Cliff, 2026-11-09) — say so, so he
+    // knows why there isn't one yet
+    const earn = !compounds && !still && s.clue_at && found < s.clue_at && s.clue_at < total
+      ? ` Find ${s.clue_at} and you'll get a clue.` : "";
+    text = (found === total ? `You found all ${total}!` : `You found ${found} of the ${total}.`)
+      + (still ? ` Still to find: ${still}.` : "")
+      + fine + (earn || (found < total && !still ? " Keep looking!" : ""));
+    if ((s.hint || []).length) text += " There's still one in the yellow part.";
+  }
+  return text ? h("div", { class: "spot-feedback" }, text) : null;
+}
+
+async function spotCheck() {
+  const P = padState();
+  const s = P.today && P.today.handwriting && P.today.handwriting.spot;
+  if (!s || P.spotBusy) return;
+  P.spotBusy = "check";
+  paintToday();
+  try {
+    const list = s.stage === "challenge" && s.challenge && s.challenge.mech !== "tap";
+    const r = await API.post("/practice/spot", { marked: list ? [...P.spotPicks] : [...P.spotMarks],
+                                                  day: s.day, k: s.k,
+                                                  stage: s.stage || "mistakes" });
+    P.spotResult = r.result;
+  } catch (e) {
+    toast(e.status === 409 ? e.message : `Couldn't check just now: ${e.message}`,
+          e.status === 409 ? "" : "error");
+  } finally {
+    P.spotBusy = null;
+    await loadToday();
+    paintToday();
+  }
+}
+
+async function spotNew() {
+  const P = padState();
+  if (P.spotBusy) return;
+  P.spotBusy = "new";
+  paintToday();
+  try { await API.post("/practice/spot/new"); P.spotResult = null; }
+  catch (e) { toast(`Couldn't get another passage: ${e.message}`, "error"); }
+  finally {
+    P.spotBusy = null;
+    await loadToday();
+    paintToday();
+  }
 }
 
 /** How his answer to the passage's question was marked — once his page is in. The
@@ -3444,6 +4263,7 @@ function todayItem(label, text, done, trouble) {
  * plainly there. Parents only — the server refuses everyone else these routes. */
 const HW_STATUS = {
   accepted: ["Counted", "badge-ok"], needs_review: ["Needs you", "badge-warn"],
+  untidy: ["Not neat enough", "badge-danger"],
   reading: ["Reading\u2026", "badge-accent"], rejected: ["Rejected", "badge-danger"],
   duplicate: ["Same file again", "badge-muted"],
 };
@@ -3466,6 +4286,14 @@ function handwritingAdmin() {
   const pages = H.pages || [];
   const cur = hwPassage(H.passage);
   if (cur) list.append(cur);
+  const ex = hwExtra(H.extra);
+  if (ex) list.append(ex);
+  const sp = hwSpot(H.spot, H.spot_attempts);
+  if (sp) list.append(sp);
+  const chal = hwChallenge(H.challenge);
+  if (chal) list.append(chal);
+  const neat = hwQuality(H.quality);
+  if (neat) list.append(neat);
   if (!pages.length) list.append(h("p", { class: "empty" }, "No pages scanned in the last fortnight."));
   for (const p of pages) list.append(hwPage(p));
   return h("div", {},
@@ -3494,6 +4322,224 @@ function hwPassage(ps) {
           ? ` \u2014 marked right if it says any of: ${ps.answer_words.join(", ")}` : "") : null));
 }
 
+/** The extra passage — the A4 page for a day off a timeout — for a parent: its terms,
+ *  whether it is on offer (only while a timeout stands), and the tally. */
+function hwExtra(x) {
+  if (!x || !x.enabled) return null;
+  const bits = [`Extra passage #${x.number}`];
+  if (x.text) {
+    bits.push(`${x.words ?? x.text.split(/\s+/).length} words`, `asked for ${x.words_asked}`,
+      x.by === "model" ? "written by the model" : "from the list");
+    if (x.title) bits.push(`“${x.title}”`);
+  } else {
+    bits.push("not written yet");
+  }
+  bits.push(x.offered ? "on offer — a timeout stands" : "not on offer — no timeout stands");
+  const terms = `${daysWord(x.days_off)} off every timeout of his for an A4 page Warden can read `
+    + `${Math.round(x.need * 100)}% of (spelling forgiven), ${x.per_day} a day at most. `
+    + `${x.earned} earned so far` + (x.earned_today ? `, ${x.earned_today} today` : "") + ".";
+  return h("div", { class: "card hw-passage hw-extra" },
+    h("div", { class: "hw-facts" }, bits.join(" · ")),
+    h("div", { class: "hw-detail" }, terms),
+    x.why ? h("div", { class: "hw-detail" }, `The model couldn't write this one: ${x.why}`) : null,
+    x.text ? h("details", { class: "hw-text" },
+      h("summary", {}, "The extra passage"),
+      h("p", { class: "hw-detail" }, x.text)) : null);
+}
+
+/** Which kinds of challenge follow the mistakes, and why: Atom's score for the topics
+ *  each one practises. The weakest few take turns. */
+function hwChallenge(c) {
+  if (!c || !c.enabled) return null;
+  const score = (v) => v == null ? "no Atom score" : `${Math.round(v)}%`;
+  const inRot = c.kinds.filter((k) => k.in_rotation);
+  const next = c.kinds.find((k) => k.kind === c.next);
+  return h("div", { class: "card hw-passage" },
+    h("div", { class: "hw-facts" }, "English challenge — after the mistakes, a different kind each day"),
+    h("div", { class: "hw-detail" },
+      `In rotation (his weakest ${c.areas} by Atom): `
+      + inRot.map((k) => `${k.label} ${score(k.score)}`).join(" · ")
+      + (next ? `. Next up: ${next.label}.` : ".")),
+    h("details", { class: "hw-text" },
+      h("summary", {}, c.atom_at ? `What Atom says — read ${timeAgo(c.atom_at)}` : "What Atom says — nothing read yet"),
+      h("table", { class: "spot-track-table" },
+        h("thead", {}, h("tr", {}, ...["Challenge", "Atom score", "From these Atom topics", ""].map((t) => h("th", {}, t)))),
+        h("tbody", {}, ...c.kinds.map((k) => h("tr", {},
+          h("td", {}, k.label),
+          h("td", {}, score(k.score)),
+          h("td", {}, (k.topics || []).map((t) => `${t.atom} ${Math.round(t.score)}%`).join(", ") || "—"),
+          h("td", {}, k.in_rotation ? h("span", { class: "badge badge-accent" }, "in rotation") : ""))))),
+      (c.weakest || []).length ? h("p", { class: "hw-detail" }, "His weakest English and verbal reasoning topics on Atom: "
+        + c.weakest.map((t) => `${t.atom} ${Math.round(t.score)}%`).join(", ") + ".") : null));
+}
+
+/** The neatness bar, and how each graded page measured up. */
+function hwQuality(q) {
+  if (!q || !q.enabled) return null;
+  const hist = q.history || [];
+  const mean = hist.length ? hist.reduce((a, p) => a + p.score, 0) / hist.length : null;
+  return h("div", { class: "card hw-passage" },
+    h("div", { class: "hw-facts" }, "Neatness — how the page is written"),
+    h("div", { class: "hw-detail" },
+      `Each page is marked on straight lines, letter size, word spacing, letter shapes and tidiness (0–4 each, ${q.reads} reads averaged). `
+      + (q.decides ? `A page under ${outOf20(q.minimum)} doesn't count.` : "For information — it decides nothing.")
+      + (mean != null ? ` ${plural(hist.length, "page", "pages")} graded so far, averaging ${outOf20(mean)}.` : "")),
+    hist.length ? h("div", { class: "hw-detail" }, hist.slice(-12).map((p) =>
+      `${new Date(p.day + "T12:00:00").toLocaleDateString([], { day: "numeric", month: "short" })}: ${Math.round(p.score * 200) / 10}`).join(" · ")) : null);
+}
+
+/** Spot the mistakes, for a parent: each of today's passages with its mistakes
+ *  marked and how every check went, then his attempts passage by passage. */
+function hwSpot(sp, days) {
+  days = days || [];
+  if (!(sp && sp.sets && sp.sets.length) && !days.length) return null;
+  const card = h("div", { class: "card hw-passage" },
+    h("div", { class: "hw-facts" }, "Spot the mistakes — every day"));
+  for (const set of (sp && sp.sets) || []) {
+    const n = set.mistakes.length;
+    const at = new Map(set.mistakes.map((m) => [m.i, m]));
+    const tries = (cs) => cs.filter((c) => !c.repeat).length;
+    const bits = [`Passage ${set.k + 1}`,
+      set.from === "passage" ? "the one he copies" : "just for spotting",
+      set.by === "file" ? "from the list" : "written by the model"];
+    if (set.title) bits.push(`“${set.title}”`);
+    const chk = (set.challenge && set.challenge.checks) || [];
+    const t = tries(set.checks) + tries(set.compound_checks || []) + tries(chk);
+    bits.push(set.done_at ? `done at ${fmtTime(set.done_at)}, ${plural(t, "try", "tries")}`
+      : set.checks.length ? `not yet — ${plural(t, "try", "tries")}`
+      : "not tried yet");
+    card.append(h("div", { class: "hw-detail" }, bits.join(" · ")));
+    if (set.checks.length) {
+      card.append(h("div", { class: "hw-detail" }, "Mistakes, each check: "
+        + checkRuns(set.checks, n, " fine word")));
+    }
+    const comps = set.compounds || [];
+    if (comps.length) {
+      const cc = set.compound_checks || [];
+      card.append(h("div", { class: "hw-detail" }, "Compound words: "
+        + comps.map((c) => `${c.word} (${c.parts.join(" + ")})`).join(", ")
+        + (cc.length ? " · each check: " + checkRuns(cc, comps.length, "") : "")));
+    }
+    if (set.challenge) {
+      card.append(h("div", { class: "hw-detail" }, `Challenge — ${set.challenge.label}: `
+        + (set.challenge.answers || []).join("; ")
+        + (chk.length ? " · each check: " + checkRuns(chk, set.challenge.total, "") : "")));
+    }
+    card.append(h("details", { class: "hw-text" },
+      h("summary", {}, "The passage as he sees it, mistakes marked"),
+      h("p", { class: "hw-detail" }, (set.shown || []).map((word, i) => [at.has(i)
+        ? h("mark", { class: "spot-fixed", title: `${at.get(i).type}: should be “${at.get(i).right}”` }, word)
+        : word, " "]))));
+  }
+  const track = spotTracker(days);
+  if (track) card.append(track);
+  return card;
+}
+
+function plural(n, one, many) { return `${n} ${n === 1 ? one : many}`; }
+
+/** "1/4 (+2 fine words), 2/4 ×13, 4/4" — a run of presses with the same words
+ *  marked is one entry with how many times he pressed it. */
+function checkRuns(checks, n, fine) {
+  const runs = [];
+  for (const c of checks) {
+    if (c.repeat && runs.length) runs[runs.length - 1].times++;
+    else runs.push({ c, times: 1 });
+  }
+  return runs.map(({ c, times }) => `${c.found}/${n}`
+    + (c.extra ? ` (+${c.extra}${fine}${fine && c.extra > 1 ? "s" : ""})` : "")
+    + (times > 1 ? ` ×${times}` : "")).join(", ");
+}
+
+const SPOT_END = {
+  done: ["Done", "badge-ok"], going: ["Still going", "badge-accent"],
+  left: ["Left for another", "badge-warn"], skipped: ["Skipped, not tried", "badge-warn"],
+  unfinished: ["Not finished", "badge-danger"], untried: ["Not tried", "badge-muted"],
+};
+
+function spotSecs(s) {
+  if (s == null) return "";
+  return s < 60 ? "under a minute" : `${Math.round(s / 60)} min`;
+}
+
+/** One step of a passage (the mistakes, or the compound words), as a table cell. */
+function spotStep(a, label) {
+  if (!a) return h("td", { class: "spot-track-none" }, "none in it");
+  if (!a.tries) return h("td", { class: "spot-track-none" }, label ? `${label} — not tried` : "—");
+  const sub = [];
+  if (a.first) sub.push(`first ${a.first.found}/${a.total}` + (a.first.extra ? `, +${a.first.extra} fine` : ""));
+  if (a.repeats) sub.push(`${a.repeats} repeat${a.repeats > 1 ? "s" : ""}`);
+  if (a.clue) sub.push("had a clue");
+  // timed from his first check, so one check alone has no time worth showing
+  if (a.seconds != null && a.tries + a.repeats > 1) sub.push(spotSecs(a.seconds));
+  return h("td", {},
+    label ? h("span", { class: "spot-track-sub" }, label) : null,
+    h("strong", {}, plural(a.tries, "try", "tries")),
+    a.finished ? "" : ` · best ${a.best}/${a.total}`,
+    h("span", { class: "spot-track-sub" }, sub.join(" · ")));
+}
+
+/** His attempts, a row per passage, a fortnight at a time, with averages over the
+ *  steps he finished at the top. A try is a press of Check with different words
+ *  marked; pressing it again with nothing changed is a repeat. */
+function spotTracker(days) {
+  if (!days.length) return null;
+  const all = days.flatMap((d) => d.passages);
+  const avg = (step) => {
+    const xs = all.map((p) => p[step]).filter((a) => a && a.finished);
+    if (!xs.length) return null;
+    const mean = (f) => (xs.reduce((s, a) => s + f(a), 0) / xs.length).toFixed(1).replace(/\.0$/, "");
+    return { n: xs.length, tries: mean((a) => a.tries), first: mean((a) => a.first.found),
+             of: new Set(xs.map((a) => a.total)).size === 1 ? xs[0].total : null };
+  };
+  const m = avg("mistakes"), c = avg("compounds");
+  const triesWord = (x) => `${x} ${x === "1" ? "try" : "tries"}`;
+  const count = (st) => all.filter((p) => p.status === st).length;
+  const said = [`${plural(count("done"), "passage", "passages")} done`];
+  if (count("skipped")) said.push(`${count("skipped")} skipped without a try`);
+  if (count("left") + count("unfinished")) said.push(`${count("left") + count("unfinished")} tried and given up on`);
+  const line = [said.join(", ") + "."];
+  if (m) line.push(`Finding the mistakes took ${triesWord(m.tries)} on average `
+    + `(first try: ${m.first}${m.of ? ` of ${m.of}` : " found"}).`);
+  if (c) line.push(`The compound words took ${triesWord(c.tries)}.`);
+  const ch = avg("challenge");
+  if (ch) line.push(`The challenges took ${triesWord(ch.tries)}.`);
+
+  const rows = [];
+  for (const d of days) {
+    const day = new Date(d.day + "T12:00:00").toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" });
+    rows.push(h("tr", { class: "spot-track-day" }, h("td", { colspan: "4" },
+      `${day} · ${d.done} of ${plural(d.passages.length, "passage", "passages")} done`)));
+    for (const p of d.passages) {
+      const [label, cls] = SPOT_END[p.status] || [p.status, "badge-muted"];
+      const tag = [p.from === "passage" ? "the one he copies" : "", p.by === "file" ? "from the list" : ""]
+        .filter(Boolean).join(", ");
+      rows.push(h("tr", {},
+        h("td", {}, `${p.k + 1}`, p.title ? ` “${p.title}”` : "",
+          tag ? h("span", { class: "spot-track-sub" }, tag) : null),
+        spotStep(p.mistakes),
+        !p.mistakes.finished && (p.compounds || p.challenge)
+          ? h("td", { class: "spot-track-none" }, "—")
+          : spotStep(p.challenge || p.compounds, p.challenge ? p.challenge.label : p.compounds ? "Compound words" : ""),
+        h("td", {}, h("span", { class: `badge ${cls}` }, label),
+          p.done_at ? h("span", { class: "spot-track-sub" }, fmtTime(p.done_at)) : null)));
+    }
+  }
+  return h("div", { class: "spot-track" },
+    h("div", { class: "hw-facts" }, "His attempts — last fortnight"),
+    h("p", { class: "hw-detail" }, line.join(" ")),
+    h("div", { class: "spot-track-scroll" },
+      h("table", { class: "spot-track-table" },
+        h("thead", {}, h("tr", {}, ...["Passage", "Mistakes", "Then", "How it ended"]
+          .map((t) => h("th", {}, t)))),
+        h("tbody", {}, ...rows))),
+    h("p", { class: "hw-detail" },
+      "A try is a press of Check with different words marked; pressing it again with "
+      + "nothing changed is a repeat. “+2 fine” is words he marked that had "
+      + "nothing wrong with them. A clue (the kinds still to find, or the sentence "
+      + "shaded) comes only after a check that found at least half."));
+}
+
 const HW_MARK = { right: "answer right", not_right: "answer not right", missing: "no answer" };
 
 function hwPage(p) {
@@ -3501,12 +4547,16 @@ function hwPage(p) {
   const d = r.date || null;
   const [label, cls] = HW_STATUS[p.status] || ["Didn't count", "badge-danger"];
   const img = `/api/handwriting/pages/${p.id}/image`;
+  const extra = p.kind === "extra";
+  const passageText = extra ? ((((p.task || {}).extra) || {}).text || p.passage) : p.passage;
   const facts = [fmtDateTime(p.seen_at)];
   if (d) facts.push(`date \u201c${d.text || "?"}\u201d${d.line ? ` on line ${d.line}` : ""}`);
   if (p.words != null) facts.push(`${p.words} words`);
-  if (p.legibility != null) facts.push(p.passage
+  if (p.legibility != null) facts.push(passageText
     ? `${Math.round(p.legibility * 100)}% of the passage read back`
     : `legibility ${Math.round(p.legibility * 100)}%`);
+  if (p.quality != null) facts.push(`neatness ${outOf20(p.quality)}`);
+  if (extra) facts.push(p.credit ? "earned a day off" : p.status === "accepted" ? "no day off" : "");
   if (p.pages > 1) facts.push(`${p.pages} pages, first one read`);
   if (p.answer_mark) facts.push(HW_MARK[p.answer_mark] || p.answer_mark);
   if ((p.decided_by || "").startsWith("user:")) facts.push(`decided by ${p.decided_by.slice(5)}`);
@@ -3528,14 +4578,16 @@ function hwPage(p) {
     h("div", { class: "hw-body" },
       h("div", { class: "hw-top" },
         h("span", { class: `badge ${cls}` }, label),
+        extra ? h("span", { class: "badge badge-accent" }, "Extra page") : null,
+        extra && p.credit ? h("span", { class: "badge badge-ok" }, "a day off") : null,
         h("span", { class: "hw-file" }, p.file)),
       p.problem ? h("div", { class: "hw-problem" }, p.problem) : null,
       p.detail ? h("div", { class: "hw-detail" }, p.detail) : null,
-      h("div", { class: "hw-facts" }, facts.join(" \u00b7 ")),
+      h("div", { class: "hw-facts" }, facts.filter(Boolean).join(" \u00b7 ")),
       r.body ? h("details", { class: "hw-text" },
         h("summary", {}, "What Warden read"),
         h("pre", {}, r.body),
-        p.passage ? h("p", { class: "hw-detail" }, "The passage: ", p.passage) : null,
+        passageText ? h("p", { class: "hw-detail" }, extra ? "The extra passage: " : "The passage: ", passageText) : null,
         q ? h("p", { class: "hw-detail" }, "The question: ", q, " \u2014 he answered ",
           r.answer ? `\u201c${r.answer}\u201d` : "nothing Warden could find",
           p.task.answer ? ` (wanted \u201c${p.task.answer}\u201d)` : "") : null,
@@ -3569,6 +4621,9 @@ function scoreStrip(s) {
     s.corrected ? h("span", { class: "pad-score-sep" }, "·") : null,
     s.corrected ? h("span", { class: "pad-score-lbl" },
       `${s.first_time} first time`) : null,
+    s.spotted && s.spotted.tried ? h("span", { class: "pad-score-sep" }, "·") : null,
+    s.spotted && s.spotted.tried ? h("span", { class: "pad-score-lbl" },
+      `${s.written.right} written, ${s.spotted.right} spotted`) : null,
     s.streak > 1 ? h("span", { class: "pad-streak" }, `${s.streak} in a row`) : null);
 }
 
@@ -3948,7 +5003,14 @@ async function loadView(view) {
       const st = await API.get("/state");
       if (st && st.holds !== undefined) store.holds = st.holds || {};
       if (st && st.unblocks !== undefined) store.unblocks = st.unblocks || {};
+      if (st && st.timeouts !== undefined) store.timeouts = st.timeouts || [];
       store.snapshot = st;
+      // the reasons and the record are a parent's: a separate, parents-only read
+      if (canControl()) {
+        API.get("/timeouts")
+          .then((tf) => { store.timeoutsFull = tf || null; if (store.view === "dashboard") render(); })
+          .catch(() => { store.timeoutsFull = null; });
+      }
       // separate call: each managed service is probed over SSH, so it's slower and
       // must not hold up the switches rendering
       API.get("/hosts/services")

@@ -105,7 +105,9 @@ def main() -> int:
         check(r.status_code == 200, f"GET {path} is open", f"got {r.status_code}")
     # Since 2026-11-04 the Devices page carries MAC addresses and every unknown address
     # with what it streams — the Attempts page's sensitivity, so the same treatment.
-    for path in ("/api/devices", "/api/actions/reset"):
+    # 2026-11-16: /api/timeouts carries the reasons a parent gave for taking a service
+    # away; his strip says what and until when without them.
+    for path in ("/api/devices", "/api/actions/reset", "/api/timeouts"):
         r = client.get(path)
         check(r.status_code == 401, f"GET {path} needs a parent", f"got {r.status_code}")
     r = client.get("/")
@@ -123,10 +125,16 @@ def main() -> int:
     # Numbers page records a child's practice, and has his "check now" button, and he
     # has no account. If someone adds a third entry to _PUBLIC_WRITE, this fails and
     # they have to come and say why — which is the whole point of sweeping the routes
-    # in the first place. (2026-10-28: check-now — it decides nothing, see checknow.py.)
-    check(_PUBLIC_WRITE == {"/api/practice/attempt", "/api/practice/check-now"},
-          "the public-write list is still just the child's practice page and his "
-          "check-now button", f"got {sorted(_PUBLIC_WRITE)}")
+    # in the first place. (2026-10-28: check-now — it decides nothing, see checknow.py.
+    # 2026-11-08: his spot-the-mistakes check and "another passage" — the server holds
+    # where the mistakes are and answers only with counts, see proofread.py.
+    # 2026-11-28: the grid of back-to-front digits — asking to see it, and each tap on
+    # it. The server holds which are reversed and its own clock, see practice.py.)
+    check(_PUBLIC_WRITE == {"/api/practice/attempt", "/api/practice/check-now",
+                            "/api/practice/spot", "/api/practice/spot/new",
+                            "/api/practice/mirror/start", "/api/practice/mirror/tap"},
+          "the public-write list is still just the child's practice page, his "
+          "check-now button and his spot-the-mistakes", f"got {sorted(_PUBLIC_WRITE)}")
     routes = [r for r in mutating_routes(app) if r[1] not in _PUBLIC_WRITE]
     check(len(routes) >= 15, f"swept {len(routes)} mutating routes off the app itself")
     for method, path in routes:

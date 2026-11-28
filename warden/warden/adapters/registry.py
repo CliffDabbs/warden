@@ -484,6 +484,9 @@ class SourceRegistry:
             if docs and res.state is not None:
                 res.state["documents"] = docs
 
+            for name, value in (res.extras or {}).items():
+                self.ctx.db.set_kv(f"extra:{key}:{name}", json.dumps(value, default=str))
+
             state_changed = False
             if res.state:      # latest "state of play" the rules judge against
                 self.ctx.db.set_kv(f"state:{key}", json.dumps(res.state, default=str))

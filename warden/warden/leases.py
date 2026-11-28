@@ -7,9 +7,19 @@ The router's ARP table adds the devices that are on the network right now, inclu
 any with a fixed address that never asks DHCP for one.
 
 This module only READS. One SSH command, run through the existing `hosts:` plumbing
-(hosts.py), prints pfSense's lease files and its ARP table; the parsers below turn that
-into `Lease`s. Both of pfSense's DHCP servers are understood — ISC dhcpd (the default up
-to 2.7) and Kea (the default since) — so a pfSense upgrade doesn't silently blind it.
+(hosts.py), prints pfSense's lease files, the names its DNS resolver has registered for
+each lease, and its ARP table; the parsers below turn that into `Lease`s and a name per
+address. Both of pfSense's DHCP servers are understood — ISC dhcpd (the default up to
+2.7) and Kea (the default since) — so a pfSense upgrade doesn't silently blind it.
+
+**The registered names are what's live.** On this pfSense (2.9.0) Kea's lease file has
+not been written since 2026-10-22, but `/var/unbound/leases/leases4.conf` — the name
+each DHCP client announced, registered in the resolver — is rewritten on every lease.
+A name matters more than a MAC for anything that docks: a Surface Dock has its own
+network adapter, so a laptop plugged into it shows up with the DOCK's MAC and the
+dock's address, and only the name it gives DHCP (`surface`) says which laptop it is.
+On 2026-11-06 Luke's laptop sat on Asta's dock as "a stranger at .170" for an hour and
+a half of YouTube. See devicewatch.py for how names decide who holds an address.
 
     pfSense:  System > User Manager — a user (e.g. `warden`) with the privilege
               "User - System: Shell account access"; System > Advanced: Secure Shell on.
@@ -29,13 +39,17 @@ from typing import Optional
 
 ISC_FILE = "/var/dhcpd/var/db/dhcpd.leases"
 KEA_FILE = "/var/lib/kea/dhcp4.leases"
+NAMES_FILE = "/var/unbound/leases/leases4.conf"
 _ISC_MARK, _KEA_MARK, _ARP_MARK = "#==WARDEN-ISC==#", "#==WARDEN-KEA==#", "#==WARDEN-ARP==#"
+_NAMES_MARK = "#==WARDEN-NAMES==#"
+_MARKS = (_ISC_MARK, _KEA_MARK, _NAMES_MARK, _ARP_MARK)
 
 # /bin/sh explicitly: a pfSense shell account's login shell is tcsh, where `2>/dev/null`
 # is a syntax error. -n: no reverse lookups, so the ARP read is instant.
 COMMAND = ("/bin/sh -c '"
            f"echo \"{_ISC_MARK}\"; cat {ISC_FILE} 2>/dev/null; "
            f"echo \"{_KEA_MARK}\"; cat {KEA_FILE} 2>/dev/null; "
+           f"echo \"{_NAMES_MARK}\"; cat {NAMES_FILE} 2>/dev/null; "
            f"echo \"{_ARP_MARK}\"; arp -an 2>/dev/null'")
 
 _MAC = re.compile(r"^([0-9a-f]{1,2}[:-]){5}[0-9a-f]{1,2}$", re.I)
@@ -155,33 +169,74 @@ def parse_arp(text: str) -> list[Lease]:
     return out
 
 
+_LOCAL_DATA = re.compile(r'local-data:\s*"(\S+)\s+\d+\s+IN\s+(A|PTR)\s+(\S+)"', re.I)
+
+
+def parse_names(text: str) -> dict[str, str]:
+    """pfSense's resolver registrations (`leases4.conf`) → {ip: short hostname}.
+
+        local-data: "surface.home.arpa. 240000 IN A 10.7.11.170"
+        local-data: "170.11.7.10.in-addr.arpa. 240000 IN PTR surface.home.arpa."
+
+    The PTR line is the answer for an address (one per address); an A line fills in an
+    address with no PTR. Names are lower-cased and cut to their first label, like
+    every other hostname in Warden.
+    """
+    ptr: dict[str, str] = {}
+    a: dict[str, str] = {}
+    for m in _LOCAL_DATA.finditer(text or ""):
+        owner, kind, value = m.group(1).rstrip("."), m.group(2).upper(), m.group(3).rstrip(".")
+        if kind == "PTR":
+            octets = owner.lower().removesuffix(".in-addr.arpa").split(".")
+            if len(octets) == 4 and all(o.isdigit() for o in octets):
+                ptr[".".join(reversed(octets))] = value.split(".")[0].lower()
+        elif re.fullmatch(r"\d+\.\d+\.\d+\.\d+", value):
+            a.setdefault(value, owner.split(".")[0].lower())
+    return {**a, **ptr}
+
+
+def _sections(text: str) -> dict[str, str]:
+    """Cut the command's output at its marks. A mark that's missing (an older command,
+    a test) just means an empty section; each section runs to the next mark present."""
+    found = sorted((i, m) for m in _MARKS if (i := (text or "").find(m)) >= 0)
+    out = {m: "" for m in _MARKS}
+    for n, (i, m) in enumerate(found):
+        end = found[n + 1][0] if n + 1 < len(found) else None
+        out[m] = text[i + len(m): end]
+    return out
+
+
 def parse_output(text: str, now: Optional[datetime] = None) -> tuple[list[Lease], str]:
     """The SSH command's whole output → (leases, which DHCP server it came from).
 
-    Kea wins when both files exist (a migrated box keeps the old ISC file around).
-    ARP entries are added for addresses no live lease covers, so a fixed-address
-    device is still known by its MAC.
+    Kea wins when both files hold a live lease (a migrated box keeps the old ISC file
+    around); a file with nothing live in it — Kea's here since 2026-10-22 — doesn't
+    count. ARP entries are added for addresses no live lease covers, so a fixed-address
+    device is still known by its MAC; each carries the name pfSense has registered for
+    its address, if any (see read_names / parse_names for the names themselves).
     """
-    def section(mark: str, nxt: Optional[str]) -> str:
-        i = text.find(mark)
-        if i < 0:
-            return ""
-        j = text.find(nxt, i) if nxt else -1
-        return text[i + len(mark): j if j >= 0 else None]
-
-    isc = parse_isc(section(_ISC_MARK, _KEA_MARK), now)
-    kea = parse_kea(section(_KEA_MARK, _ARP_MARK).strip(), now)
-    arp = parse_arp(section(_ARP_MARK, None))
-    leases, server = (kea, "kea") if kea else (isc, "isc" if isc else "")
+    sec = _sections(text)
+    isc = parse_isc(sec[_ISC_MARK], now)
+    kea = parse_kea(sec[_KEA_MARK].strip(), now)
+    arp = parse_arp(sec[_ARP_MARK])
+    names = parse_names(sec[_NAMES_MARK])
+    if any(l.active for l in kea):
+        leases, server = kea, "kea"
+    elif any(l.active for l in isc):
+        leases, server = isc, "isc"
+    else:
+        leases, server = [], ""
     live = {l.ip for l in leases if l.active}
     for a in arp:
         if a.ip not in live:
+            a.hostname = names.get(a.ip, "")
             leases.append(a)
     return leases, server or ("arp" if arp else "")
 
 
-async def read_leases(ctx) -> tuple[list[Lease], str]:
-    """Run the command on `network.leases_host`. Raises with a reason a parent can act on."""
+async def read_leases(ctx) -> tuple[list[Lease], str, dict[str, str]]:
+    """Run the command on `network.leases_host` → (leases, server, registered names).
+    Raises with a reason a parent can act on."""
     name = ctx.config.network.leases_host
     host = ctx.config.host(name) if name else None
     if host is None:
@@ -194,4 +249,4 @@ async def read_leases(ctx) -> tuple[list[Lease], str]:
     if not leases:
         raise RuntimeError(f"no leases or ARP entries readable on {host.address}"
                            + (f": {err[:200]}" if err else f" (exit {status})"))
-    return leases, server
+    return leases, server, parse_names(_sections(out)[_NAMES_MARK])

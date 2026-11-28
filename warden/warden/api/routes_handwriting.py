@@ -37,9 +37,17 @@ def _page(svc, page: dict) -> dict:
 async def pages(request: Request, days: int = 14) -> dict:
     """Every page from the last `days` days, newest first, with what was read."""
     svc = _svc(request)
-    since = (svc.today() - timedelta(days=max(0, min(days, 120)))).isoformat()
+    days = max(0, min(days, 120))
+    since = (svc.today() - timedelta(days=days)).isoformat()
     return {"status": svc.status(), "today": svc.day_view(),
             "passage": svc.passage_info(svc.today()),
+            "extra": svc.extra_info(),          # the A4 page for a day off a timeout
+            "spot": svc.spot_info(svc.today()),
+            "spot_attempts": svc.spot_attempts(days + 1),    # the same days as the pages
+            # which kinds of challenge are in rotation, and what Atom says behind that
+            "challenge": svc.challenge_info(svc.today()),
+            # the neatness bar, and how his pages have measured up against it
+            "quality": svc.quality_info(),
             "pages": [_page(svc, p) for p in
                       svc.ctx.db.handwriting_recent(svc.subject, since)]}
 

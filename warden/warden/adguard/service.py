@@ -72,6 +72,14 @@ class AdGuardService:
         # exactly those services on exactly that device alone. main.py points this at
         # the DB; a callable so every write sees the live answer, not a stale copy.
         self.exemptions: Callable[[], dict[str, set[str]]] = lambda: {}
+        # {group: {service, ...}} a timeout holds shut (warden/timeouts.py): no write
+        # through here opens one of these, whoever asked — a rule, a hand, Reset. The
+        # one place the hold lives; callers read the same answer to say what they kept.
+        self.banned: Callable[[], dict[str, set[str]]] = lambda: {}
+        # {device: {service, ...}} a parent has opened IN SPITE of a timeout, on that one
+        # device, for a while (a device unblock with `despite` set): the hold spares
+        # exactly these. main.py points it at the DB, like `exemptions`.
+        self.spared: Callable[[], dict[str, set[str]]] = lambda: {}
 
     # ── lifecycle ────────────────────────────────────────────────────────────
     async def connect(self) -> None:
@@ -205,12 +213,19 @@ class AdGuardService:
         if bad:
             raise ValueError(f"{name} ({cc.group}) has no managed service {', '.join(bad)}")
         blocked = set(raw.get("blocked_services") or [])
+        shut = self._held(cc.group, set(states), name)
         new = set(blocked)
         for svc, st in states.items():
-            (new.add if st is ServiceState.blocked else new.discard)(svc)
+            (new.add if st is ServiceState.blocked or svc in shut else new.discard)(svc)
         if new != blocked:
             await self._backend.set_client_services(name, sorted(new))
         return sorted(blocked ^ new)
+
+    def _held(self, group: str, svc_ids: set[str], client: str) -> set[str]:
+        """Of `svc_ids`, the ones a timeout holds shut ON THIS DEVICE: the group's
+        banned services, less what a parent has opened here in spite of it."""
+        shut = self.banned().get(group, set()) & svc_ids
+        return (shut - set(self.spared().get(client) or ())) if shut else shut
 
     async def set_client_ids(self, name: str, ids: list[str]) -> None:
         """Replace an AdGuard client's identifiers (its addresses). devicewatch.py
@@ -356,7 +371,9 @@ class AdGuardService:
         if cur is None:                            # device not provisioned in AdGuard yet
             raise ValueError(f"client not present in AdGuard: {client!r}")
         blocked = set(cur.get("blocked_services") or [])
-        new = (blocked | svc_ids) if state is ServiceState.blocked else (blocked - svc_ids)
+        shut = self._held(cc.group, svc_ids, client)
+        new = ((blocked | svc_ids) if state is ServiceState.blocked
+               else (blocked - svc_ids) | shut)
         if new != blocked:
             await self._backend.set_client_services(client, sorted(new))
 
@@ -374,6 +391,10 @@ class AdGuardService:
             raise ValueError(f"client not present in AdGuard: {client!r}")
         if not any(s.id == service for s in self.config.services):
             raise ValueError(f"unknown service: {service!r}")
+        cc = next((c for c in self._resolve_clients(await self._backend.get_clients())
+                   if c.name == client), None)
+        if cc is not None and self._held(cc.group, {service}, client):
+            state = ServiceState.blocked           # a timeout holds it shut
         blocked = set(cur.get("blocked_services") or [])
         new = (blocked | {service}) if state is ServiceState.blocked else (blocked - {service})
         if new != blocked:
@@ -387,17 +408,22 @@ class AdGuardService:
         raws = await self._backend.get_clients()
         by_name = {c.get("name"): c for c in raws}
         exempt = self.exemptions()
+        # a timeout's switches are shut whatever was asked, and an ordinary device
+        # unblock doesn't shelter them — only one a parent made in spite of it, on
+        # that one device (`spared`), which _held leaves out
         for cc in self._members(group, self._resolve_clients(raws)):
             raw = by_name.get(cc.name)
             if raw is None:                        # skip devices not yet in AdGuard
                 continue
+            shut = self._held(group, svc_ids, cc.name)
             # a service unblocked by hand on this device outranks the group write;
             # the device's other services follow the group as usual
-            mine = svc_ids - set(exempt.get(cc.name) or ())
+            mine = svc_ids - (set(exempt.get(cc.name) or ()) - shut)
             if not mine:
                 continue
             blocked = set(raw.get("blocked_services") or [])
-            new = (blocked | mine) if state is ServiceState.blocked else (blocked - mine)
+            new = ((blocked | mine) if state is ServiceState.blocked
+                   else (blocked - mine) | (mine & shut))
             if new != blocked:                     # only write when something changes
                 await self._backend.set_client_services(cc.name, sorted(new))
 

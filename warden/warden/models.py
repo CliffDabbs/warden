@@ -169,6 +169,18 @@ class ManagedServiceConfig(BaseModel):
     confirm: bool = True            # ask before stopping (it hits everyone)
 
 
+class PracticeMirrorConfig(BaseModel):
+    """Spot the ones that are back to front (2026-11-28): every other number is a grid
+    of digits, a few of them reversed, and a few seconds to tap those. It takes turns
+    with writing a number, and one found counts towards `daily_target` like one
+    written."""
+    enabled: bool = True
+    seconds: float = 5              # from the grid appearing to the last one found
+    min_cells: int = 10             # digits in a grid: somewhere between these two
+    max_cells: int = 20
+    max_reversed: int = 3           # one to this many of them are back to front
+
+
 class PracticeConfig(BaseModel):
     """What the Numbers page asks for in a day.
 
@@ -185,6 +197,7 @@ class PracticeConfig(BaseModel):
     check_refresh: list[str] = Field(default_factory=list)
     # One press per this many seconds; a press inside it gets the last answer back.
     check_cooldown_seconds: int = 120
+    mirror: PracticeMirrorConfig = Field(default_factory=PracticeMirrorConfig)
 
 
 class HandwritingTaskConfig(BaseModel):
@@ -216,8 +229,87 @@ class HandwritingTaskConfig(BaseModel):
     start_words: int = 40
     grow_words: int = 1
     # model: a comprehension question under each passage, answered on the page under
-    # his copy. Marked in code; it decides only when `question_decides` is on.
+    # his copy. Marked in code; it decides only when `question_decides` is on. The kind
+    # of question takes turns (handwriting.QUESTION_KINDS): find it in the passage,
+    # find a word that means…, find a word that means the opposite of…
     question: bool = True
+
+
+class HandwritingSpotConfig(BaseModel):
+    """Spot the mistakes (proofread.py): every day, a passage with capital-letter and
+    punctuation mistakes put in, which he finds by tapping the words on his strip. On a
+    writing day it is the passage he copies; on a day off, one just for spotting.
+    `handwriting.<subject>.mistakes_spotted_today` says he has found them all."""
+    # Mistakes in each passage — one of each it can carry of: a capital letter, an
+    # apostrophe, a comma in a list, a full stop (proofread.GROUPS), then more. Always at
+    # least one capital letter and one piece of punctuation, so never fewer than 2.
+    mistakes: int = 4
+    # Checks before Warden shades the sentence(s) still holding one he hasn't found, so
+    # he can't get stuck behind a gate.
+    hint_after: int = 3
+    # "Another passage" is his to press any time. The first this many in a day are
+    # written by the model; after that they come from the passages list, so pressing
+    # it all afternoon can't run up a bill.
+    new_per_day: int = 10
+
+
+class HandwritingExtraConfig(BaseModel):
+    """Extra credit (2026-11-16): while a timeout stands, a LONGER passage — about an
+    A4 side — he can copy out for a day off it. It counts only if Warden can read
+    back at least `legibility` of it (spelling forgiven); the daily page's rules are
+    untouched. One passage at a time, fresh after each one that earns the day."""
+    enabled: bool = True
+    # How long the passage is: about an A4 side of a seven-year-old's writing.
+    words: int = 200
+    # The share of the passage Warden must read back for the page to earn the day.
+    legibility: float = 0.95
+    # What one page earns, in days off, and how many pages a day can earn it.
+    days_off: int = 1
+    per_day: int = 1
+
+
+class HandwritingChallengeConfig(BaseModel):
+    """The step after the mistakes (challenge.py): a different kind of English
+    challenge each day — comprehension, a shuffled sentence, synonyms, antonyms,
+    pronouns, odd one out, letter sequences, compound words — instead of compound
+    words every time. Which kinds are in rotation is read off Atom: his weakest
+    `areas` of them, by Atom's own score for the topics each one practises."""
+    enabled: bool = False
+    # How many kinds take turns: his weakest this many.
+    areas: int = 6
+    # Leave empty for all of them; or name the only kinds allowed (challenge.KINDS).
+    kinds: list[str] = Field(default_factory=list)
+
+
+class HandwritingQualityConfig(BaseModel):
+    """How neatly the page is written (handwriting.PageGrader): five things — straight
+    lines, letter size, word spacing, letter shapes, tidiness — each marked 0-4 from
+    the scan, as a score out of 20 (held here as 0-1)."""
+    enabled: bool = False
+    # Whether it decides: a page under `minimum` doesn't count, and he is told the one
+    # thing to work on. Off = graded and shown, and decides nothing.
+    decides: bool = True
+    # The bar. 0.5 = 10 out of 20 — the middle of his first twenty pages (2026-11-28).
+    minimum: float = 0.5
+    # Reads per page; the score is their mean. A model's eye wobbles by about a point
+    # in twenty, and two reads halve the chance of that deciding a page.
+    reads: int = 2
+
+
+class TimeoutsConfig(BaseModel):
+    """A timeout: one service taken away from one child for a run of days, as a
+    punishment, with the day's work still expected (warden/timeouts.py).
+
+    While it stands nothing can switch that service on for him — not a rule, not a
+    hand-set switch, not a device unblock. And every evening it looks at whether the
+    day's work was done; a day it wasn't adds a day to the timeout. "Done" is the
+    work rule's own verdict — the same judgement that would have switched his screens
+    on — so there is one definition of a day's work, not two.
+    """
+    work_rule: str = "seed-3"         # the rule whose true verdict means "the work is done"
+    extend_at: str = "20:00"          # local; when each day of the timeout is judged
+    extend_days: int = 1              # what a day without the work costs
+    default_days: int = 5             # what the form offers
 
 
 class HandwritingConfig(BaseModel):
@@ -254,6 +346,10 @@ class HandwritingConfig(BaseModel):
     # shown (to a parent, and to Luke once his page is in), and decides nothing.
     question_decides: bool = False
     task: HandwritingTaskConfig = Field(default_factory=HandwritingTaskConfig)
+    spot: HandwritingSpotConfig = Field(default_factory=HandwritingSpotConfig)
+    extra: HandwritingExtraConfig = Field(default_factory=HandwritingExtraConfig)
+    challenge: HandwritingChallengeConfig = Field(default_factory=HandwritingChallengeConfig)
+    quality: HandwritingQualityConfig = Field(default_factory=HandwritingQualityConfig)
 
 
 class QueryLogConfig(BaseModel):
@@ -289,7 +385,7 @@ class NetworkConfig(BaseModel):
     Warden can only warn.
     """
     leases_host: str = ""             # a `hosts:` entry (pfSense), read over SSH
-    poll_seconds: int = 300
+    poll_seconds: int = 30            # one poll = how long a re-docked laptop goes unfollowed
     # A managed device with no DNS at any of its addresses for this long is reported
     # as gone quiet — usually it has moved to an address Warden doesn't know.
     silent_hours: int = 48
@@ -318,6 +414,7 @@ class WardenConfig(BaseModel):
     practice: PracticeConfig = Field(default_factory=PracticeConfig)
     handwriting: HandwritingConfig = Field(default_factory=HandwritingConfig)
     querylog: QueryLogConfig = Field(default_factory=QueryLogConfig)
+    timeouts: TimeoutsConfig = Field(default_factory=TimeoutsConfig)
 
     # convenience lookups -----------------------------------------------------
     def group(self, name: str) -> Optional[GroupConfig]:
@@ -410,6 +507,29 @@ class DeviceOverride(BaseModel):
     actor: str = "user"
 
 
+class Timeout(BaseModel):
+    """One service taken away from one child for a run of days (warden/timeouts.py).
+
+    It stands on every local day before `until`; on `until` the service is his again
+    (midnight, when everything is off anyway). `history` is every change to `until`
+    and why — the extensions for days without the work, and a parent's own changes —
+    so the length of it is never a mystery to anyone, him included.
+    """
+    id: str
+    subject: str
+    service: str
+    groups: list[str] = Field(default_factory=list)   # the group switches it holds shut
+    started_at: str = ""
+    until: str = ""                       # local ISO date: the day it lifts
+    days: int = 0                         # as first given
+    reason: str = ""
+    actor: str = "user"
+    history: list[dict] = Field(default_factory=list)   # [{at, by, change, until, why}]
+    checked_day: Optional[str] = None     # the last local day the evening check ran
+    ended_at: Optional[str] = None
+    ended_by: Optional[str] = None
+
+
 class DeviceUnblock(BaseModel):
     """One service unblocked by hand on one device: "Disney+ on the Living Room TV".
 
@@ -424,6 +544,9 @@ class DeviceUnblock(BaseModel):
     expires_at: str = ""
     actor: str = "user"
     until: str = "reset"                  # reset | 2h — what the parent chose
+    # the id of the timeout a parent opened this DESPITE (timeouts.py): the one
+    # device the hold spares, for a while — "YouTube on the TV while Luke's out"
+    despite: Optional[str] = None
 
 
 class DeviceInfo(BaseModel):

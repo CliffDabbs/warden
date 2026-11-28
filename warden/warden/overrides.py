@@ -9,10 +9,13 @@ Now (one `device_unblocks` row per device and service):
 
   * While it stands, group writes leave exactly that service on exactly that device
     alone (AdGuardService._apply); the device's other services follow the group.
-  * It ends at the **next scheduled reset of its group** — the 8pm switch-off writing
-    the switch, same as a hand-set switch (rules/dispatch.py calls `end_for_reset`
-    before that write) — or after 2 hours if that was picked. A 04:00 safety net
+  * It ends at the **next scheduled reset of its group that SHUTS the switch** — the
+    8pm switch-off writing it, same as a hand-set switch (rules/dispatch.py calls
+    `end_for_reset` before that write; a scheduled rule merely opening the switch
+    leaves the unblock be) — or after 2 hours if that was picked. A 04:00 safety net
     covers a group no schedule ever resets.
+  * A parent may make one **despite a timeout** (timeouts.py) — by name, never as part
+    of "all" — and the hold spares that one device until the unblock ends.
   * When it ends on its own clock, the device goes back **in line with its group**,
     not blocked outright: a 2-hour unblock that runs out during the evening's
     streaming window must not block the one device while the rest are allowed.
@@ -106,15 +109,35 @@ class DeviceUnblocks:
 
     # ── a parent's hand ──────────────────────────────────────────────────────
     async def unblock(self, client: str, services: list[str], until: str,
-                      who: str) -> list[DeviceUnblock]:
-        """Unblock `services` (all of the group's, if empty) on one device."""
+                      who: str, despite: bool = False) -> list[DeviceUnblock]:
+        """Unblock `services` (all of the group's, if empty) on one device.
+
+        `despite`: a parent opening a switch a TIMEOUT holds, on this one device, for
+        this while — "YouTube on the Living Room TV while Luke's out". Only for services
+        asked for by name: "all of them" always leaves a timeout's switch out, so the
+        whole-device button can't open it by accident. The row carries the timeout's id
+        and the write layer spares the device (AdGuardService.spared); the hold is back
+        the moment the unblock ends, the same way every unblock ends.
+        """
         if until not in UNTIL:
             raise ValueError(f"unknown duration: {until!r} (one of {', '.join(UNTIL)})")
         cc = await self._device(client)
         svcs = self._services(cc.group, services)
+        # a timeout's switch isn't a parent's to open by the device door either — unless
+        # said so, by name: asked for by name it is refused outright; among "all of
+        # them" it is left out and said
+        tmo = getattr(self.ctx, "timeouts", None)
+        held = {s: tmo.holding(cc.group, s) for s in svcs} if tmo is not None else {}
+        held = {s: t for s, t in held.items() if t is not None}
+        opened = dict(held) if (despite and services) else {}
+        shut = [s for s in svcs if s in held and s not in opened]
+        svcs = [s for s in svcs if s not in shut]
+        if shut and not svcs:
+            raise ValueError(tmo.refusal(cc.group, shut[0]))
         now, expires = utcnow().isoformat(), self.expiry(until)
         rows = [DeviceUnblock(client=client, service=s, created_at=now, expires_at=expires,
-                              actor=who, until=until) for s in svcs]
+                              actor=who, until=until,
+                              despite=opened[s].id if s in opened else None) for s in svcs]
         # Recorded BEFORE the write, so a rule firing in between can't re-block it.
         for r in rows:
             self.ctx.db.add_unblock(r)
@@ -125,8 +148,12 @@ class DeviceUnblocks:
             self.ctx.db.delete_unblocks(client, svcs)      # no phantom exemption
             raise
         label = "until the 8pm reset" if until == "reset" else "for 2 hours"
+        spite = "; ".join(f"{s} opened despite {tmo._name(t.subject)}'s timeout — for anyone "
+                          f"using this device" for s, t in opened.items())
         await self.ctx.audit(who, "device.unblock", client,
-                             f"{', '.join(svcs)} unblocked {label}")
+                             f"{', '.join(svcs)} unblocked {label}"
+                             + (f" · {spite}" if spite else "")
+                             + (f" · {tmo.kept_note({cc.group: set(shut)})}" if shut else ""))
         await self.ctx.after_change("device.unblock")
         return rows
 

@@ -16,6 +16,7 @@ the rest of the API's habits and the differences are deliberate:
 from __future__ import annotations
 
 import logging
+from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -77,6 +78,30 @@ async def attempt(body: AttemptBody, request: Request) -> dict:
         raise HTTPException(409, "that number has expired — here's a new one")
 
 
+class MirrorBody(BaseModel):
+    task_id: str
+    cell: Optional[int] = None      # tap: which cell; none = "my time ran out"
+
+
+@router.post("/practice/mirror/start")
+async def mirror_start(body: MirrorBody, request: Request) -> dict:
+    """He pressed Go: the grid of digits, some of them back to front, as strokes
+    already flipped — and the clock starts. Public, like /attempt."""
+    try:
+        return _svc(request).mirror_start(body.task_id)
+    except KeyError:
+        raise HTTPException(409, "that one has expired — here's a new one")
+
+
+@router.post("/practice/mirror/tap")
+async def mirror_tap(body: MirrorBody, request: Request) -> dict:
+    """One tap on the grid, judged here against the server's own clock."""
+    try:
+        return await _svc(request).mirror_tap(body.task_id, body.cell)
+    except KeyError:
+        raise HTTPException(409, "that one has expired — here's a new one")
+
+
 @router.get("/practice/stats")
 async def stats(request: Request, subject: str = "") -> dict:
     """Today, the last few attempts, and a fortnight of daily totals."""
@@ -116,8 +141,11 @@ async def today(request: Request, subject: str = "") -> dict:
     hw = getattr(ctx, "handwriting", None)
     if hw is not None and hw.subject == who:
         # A model-written passage is written the first time it is needed, and kept: the
-        # first visit of a new writing day may wait a few seconds for it.
+        # first visit of a new writing day may wait a few seconds for it. The same goes
+        # for the day's passage to spot mistakes in.
         await hw.ensure_passage(hw.today())
+        await hw.ensure_spot(hw.today())
+        await hw.ensure_extra()          # only while a timeout stands for him
 
     def sig(key: str):
         s = ctx.bus.get(key)
@@ -130,6 +158,7 @@ async def today(request: Request, subject: str = "") -> dict:
     stats = _svc(request).day_stats(who)
     target = _svc(request).target()
     check = getattr(ctx, "checknow", None)
+    tmo = getattr(ctx, "timeouts", None)
     return {
         "subject": who,
         "atom": atom,
@@ -137,7 +166,51 @@ async def today(request: Request, subject: str = "") -> dict:
                     "done": stats["right"] >= target},
         "handwriting": hw.today_view() if hw and hw.subject == who else None,
         "check": check.status(who) if check is not None else None,
+        # a service taken away for a run of days, and whether today adds to it — what
+        # and until when, never the reason (timeouts.py)
+        "timeouts": tmo.view(who) if tmo is not None else [],
     }
+
+
+class SpotBody(BaseModel):
+    """The words he marked as wrong (indexes into the passage as shown), and which
+    passage his screen was showing — so a check made against one that has since been
+    replaced isn't judged against the new one."""
+    marked: list[int] = Field(default_factory=list, max_length=500)
+    day: str = ""
+    k: Optional[int] = None
+    stage: str = ""          # "mistakes" | "compounds": the step his screen was on
+
+
+def _hw(request: Request):
+    hw = getattr(request.app.state.ctx, "handwriting", None)
+    if hw is None:
+        raise HTTPException(503, "handwriting service not available")
+    return hw
+
+
+@router.post("/practice/spot")
+async def spot(body: SpotBody, request: Request) -> dict:
+    """Check the words he tapped as mistakes. Public, like /attempt, and for the same
+    reason the answer never goes to the browser first: the server judges, and says
+    only how many he found and how many he marked are fine — never which."""
+    from ..handwriting import SpotMissing, SpotStale
+    try:
+        return await _hw(request).spot_check(body.marked, body.day, body.k, body.stage)
+    except SpotStale as e:
+        raise HTTPException(409, f"{e} — here's the one to do now")
+    except SpotMissing as e:
+        raise HTTPException(409, str(e))
+
+
+@router.post("/practice/spot/new")
+async def spot_new(request: Request) -> dict:
+    """ "Another passage": a new one with new mistakes, any time — so he can do more."""
+    from ..handwriting import SpotMissing
+    try:
+        return await _hw(request).spot_new()
+    except SpotMissing as e:
+        raise HTTPException(503, f"Couldn't find another passage just now: {e}")
 
 
 @router.post("/practice/check-now")
